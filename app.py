@@ -4,7 +4,6 @@ import pandas as pd
 import requests
 import streamlit as st
 
-
 st.set_page_config(
     page_title="Dashboard Monitoring Kualitas Air",
     page_icon="💧",
@@ -31,13 +30,31 @@ if not SUPABASE_URL.startswith("https://") or not SUPABASE_KEY.startswith(
     st.error("Gunakan URL proyek Supabase (https://) dan publishable key (sb_publishable_).")
     st.stop()
 
-
 DEVICE_ID = "esp32-01"
-KOLOM_NUMERIK = ["suhu_c", "ph", "tds_ppm", "adc_turbidity", "turbidity_index"]
+KOLOM_NUMERIK = [
+    "suhu_c",
+    "ph",
+    "tds_ppm",
+    "adc_turbidity",
+    "turbidity_voltage_gpio",
+    "turbidity_voltage_ao",
+    "turbidity_index",
+]
+
+# Gunakan Session agar koneksi ke Supabase lebih cepat saat refresh 1 detik
+@st.cache_resource
+def get_http_session() -> requests.Session:
+    session = requests.Session()
+    session.headers.update({
+        "apikey": SUPABASE_KEY,
+        "Accept": "application/json",
+    })
+    return session
+
 
 st.sidebar.header("Pengaturan Dashboard")
 banyak_data = st.sidebar.selectbox(
-    "Jumlah data terbaru", [50, 100, 300, 500, 1000], index=2
+    "Jumlah data terbaru", [50, 100, 300, 500, 1000], index=1
 )
 sembunyikan_adc_invalid = st.sidebar.checkbox(
     "Sembunyikan ADC turbidity tidak valid dari tabel/CSV", value=True
@@ -47,33 +64,33 @@ otomatis = st.sidebar.checkbox(
 )
 interval_refresh = st.sidebar.selectbox(
     "Interval penyegaran (detik)",
-    [1, 2, 3, 4],
-    index=2,
-    disabled=not otomatis
+    [1, 2, 3, 5],
+    index=0,  # Default 1 detik mengikuti direct upload ESP32
+    disabled=not otomatis,
 )
 st.sidebar.button("🔄 Muat ulang data sekarang")
 st.sidebar.caption(
-    "Default: setiap 4 detik. Pilih 3 detik jika diperlukan. "
-    "Refresh hanya mengambil data yang sudah tersimpan di Supabase; "
-    "interval pengiriman ESP32 diatur terpisah."
+    "Default: setiap 1 detik (selaras dengan interval pengiriman ESP32). "
+    "Naikkan ke 2–3 detik jika koneksi internet melambat."
 )
 
 
 def ambil_data(limit: int) -> pd.DataFrame:
     """Baca data sensor melalui REST API dengan izin SELECT/RLS."""
+    session = get_http_session()
     endpoint = f"{SUPABASE_URL}/rest/v1/monitoring_air"
-    headers = {"apikey": SUPABASE_KEY, "Accept": "application/json"}
     params = {
         "select": (
             "id,device_id,waktu,suhu_c,ph,tds_ppm,ph_warning,"
-            "adc_turbidity,turbidity_index"
+            "adc_turbidity,turbidity_voltage_gpio,turbidity_voltage_ao,"
+            "turbidity_index,turbidity_status"
         ),
         "device_id": f"eq.{DEVICE_ID}",
         "order": "waktu.desc",
         "limit": str(limit),
     }
 
-    response = requests.get(endpoint, headers=headers, params=params, timeout=15)
+    response = session.get(endpoint, params=params, timeout=10)
     response.raise_for_status()
     rows = response.json()
     if not isinstance(rows, list):
@@ -88,13 +105,14 @@ def ambil_data(limit: int) -> pd.DataFrame:
         .dt.tz_localize(None)
     )
     for kolom in KOLOM_NUMERIK:
-        df[kolom] = pd.to_numeric(df[kolom], errors="coerce")
+        if kolom in df.columns:
+            df[kolom] = pd.to_numeric(df[kolom], errors="coerce")
+        else:
+            df[kolom] = pd.NA
 
-    # Supabase mengirim bool/null; null dianggap tidak ada peringatan tersimpan.
     df["ph_warning"] = df["ph_warning"].fillna(False).astype(bool)
 
-    # ADC 0 dan 4095 adalah pembacaan tidak valid; jangan plot sebagai hasil air.
-    # Batas 5/4090 mengikuti pemeriksaan pada firmware ESP32.
+    # Validasi ADC mengikuti batas firmware ESP32 (6 s/d 4089)
     df["turbidity_adc_valid"] = df["adc_turbidity"].between(6, 4089)
     index_valid = df["turbidity_index"].between(0, 100)
     df["turbidity_index_grafik"] = df["turbidity_index"].where(
@@ -114,25 +132,25 @@ def angka_terbaru(value, unit="", digit=2) -> str:
     return f"{value:.{digit}f}{unit}"
 
 
-def kategori_turbidity(adc, indeks) -> str:
-    """Kategori relatif; bukan standar NTU atau penentu kelayakan minum."""
+def kategori_turbidity(adc, indeks, status_db=None) -> str:
+    """Menampilkan status langsung dari ESP32 jika ada, atau menghitung cadangannya."""
     if pd.isna(adc):
-        return "Belum ada data"
+        return "Belum ada data / Tidak valid"
     if adc <= 5:
         return "ADC mendekati 0 (tidak valid)"
     if adc >= 4090:
         return "ADC jenuh (tidak valid)"
-    if pd.isna(indeks) or not 0 <= indeks <= 100:
-        return "Indeks belum tersedia"
-    if indeks < 20:
-        return "BERSIH (indeks relatif)"
-    if indeks < 40:
-        return "SEDIKIT KERUH (indeks relatif)"
-    if indeks < 60:
-        return "SEDANG (indeks relatif)"
-    if indeks < 80:
+    if pd.isna(indeks) or not (0 <= indeks <= 100):
+        return "Indeks tidak valid"
+
+    # Prioritaskan status resmi yang dikirim oleh firmware ESP32 ("BERSIH" / "KERUH")
+    if isinstance(status_db, str) and status_db.strip() != "":
+        return f"{status_db.strip().upper()} (indeks relatif)"
+
+    # Cadangan perhitungan sesuai BATAS_TURBIDITY_KERUH = 21.0 di ESP32
+    if indeks > 21.0:
         return "KERUH (indeks relatif)"
-    return "SANGAT KERUH (indeks relatif)"
+    return "BERSIH (indeks relatif)"
 
 
 def grafik(df: pd.DataFrame, kolom: str, judul: str, satuan: str) -> None:
@@ -153,8 +171,7 @@ def grafik(df: pd.DataFrame, kolom: str, judul: str, satuan: str) -> None:
 
 def tampilkan_dashboard() -> None:
     try:
-        with st.spinner("Mengambil data dari Supabase REST API..."):
-            df = ambil_data(banyak_data)
+        df = ambil_data(banyak_data)
     except requests.HTTPError as exc:
         kode = exc.response.status_code if exc.response is not None else "?"
         st.error(f"Gagal mengambil data Supabase (HTTP {kode}).")
@@ -167,8 +184,9 @@ def tampilkan_dashboard() -> None:
                 st.caption("Respons kesalahan server bukan JSON.")
         if kode == 400:
             st.info(
-                "Pastikan tabel public.monitoring_air sudah memiliki kolom "
-                "adc_turbidity (int4) dan turbidity_index (float8)."
+                "Pastikan tabel public.monitoring_air memiliki kolom: "
+                "adc_turbidity, turbidity_voltage_gpio, turbidity_voltage_ao, "
+                "turbidity_index, dan turbidity_status."
             )
         elif kode in (401, 403):
             st.info("Periksa publishable key dan kebijakan SELECT/RLS tabel monitoring_air.")
@@ -181,11 +199,10 @@ def tampilkan_dashboard() -> None:
         return
 
     if df.empty:
-        st.warning("Supabase REST API mengembalikan 0 baris untuk esp32-01.")
+        st.warning(f"Supabase REST API mengembalikan 0 baris untuk {DEVICE_ID}.")
         st.info(
-            "Jika SQL Editor menunjukkan 19 baris, periksa apakah role anon "
-            "mempunyai hak SELECT dan kebijakan RLS SELECT, serta pastikan "
-            "SUPABASE_URL mengarah ke proyek yang sama."
+            "Periksa apakah role anon mempunyai hak SELECT dan kebijakan RLS SELECT "
+            "pada tabel monitoring_air."
         )
         return
 
@@ -199,45 +216,47 @@ def tampilkan_dashboard() -> None:
     kolom_ph, kolom_tds, kolom_suhu, kolom_turbidity = st.columns(4)
     with kolom_ph:
         st.metric("pH terbaru", angka_terbaru(terbaru["ph"]))
+        st.caption("Status: ⚠️ Peringatan ADC" if bool(terbaru["ph_warning"]) else "Status: Normal")
+
     with kolom_tds:
         st.metric("TDS terbaru", angka_terbaru(terbaru["tds_ppm"], " ppm"))
+        st.caption("Kalibrasi: Bawaan pabrik")
+
     with kolom_suhu:
         st.metric("Suhu terbaru", angka_terbaru(terbaru["suhu_c"], " °C"))
+        st.caption("Sensor: DS18B20")
+
     with kolom_turbidity:
         st.metric(
             "Turbidity (indeks)",
             angka_terbaru(terbaru["turbidity_index_grafik"], " %", 1),
         )
+        status_terbaru = kategori_turbidity(
+            terbaru["adc_turbidity"],
+            terbaru["turbidity_index"],
+            terbaru.get("turbidity_status"),
+        )
         st.caption(
-            f"ADC: {angka_terbaru(terbaru['adc_turbidity'], digit=0)}"
+            f"ADC: {angka_terbaru(terbaru['adc_turbidity'], digit=0)} · {status_terbaru.split(' ')[0]}"
         )
 
     if bool(terbaru["ph_warning"]):
-        st.warning("pH terbaru memiliki peringatan ADC; periksa kestabilan dan kalibrasinya.")
-    else:
-        st.info("Tidak ada flag peringatan pH terbaru. Hal ini bukan bukti akurasi sensor.")
+        st.warning("pH terbaru memiliki peringatan rentang ADC; periksa kestabilan dan kalibrasinya.")
 
     if pd.isna(terbaru["adc_turbidity"]):
-        st.info(
-            "Turbidity belum terkirim. Pada kode ESP32, aktifkan "
-            "KIRIM_TURBIDITY_SUPABASE = true setelah kolom database dibuat."
+        st.warning(
+            "Pembacaan turbidity terbaru bernilai NULL (tidak valid/fluktuatif pada ESP32). "
+            "Pastikan probe tercelup stabil tanpa gelembung udara."
         )
     elif not bool(terbaru["turbidity_adc_valid"]):
-        st.warning("ADC turbidity terbaru tidak valid dan tidak dipakai dalam grafik indeks.")
-    elif pd.isna(terbaru["turbidity_index_grafik"]):
-        st.warning("ADC turbidity terbaca, tetapi indeks belum tersedia/valid.")
-    elif terbaru["turbidity_index_grafik"] == 0:
-        st.info(
-            "Indeks turbidity 0% dapat terjadi karena pembatasan nilai hasil rumus. "
-            "Pastikan referensi ADC bersih dan keruh telah dikalibrasi ulang."
-        )
+        st.warning("ADC turbidity terbaru di luar rentang valid (6–4089) dan dikecualikan dari grafik.")
 
     jumlah_adc_invalid = int(
-        (df["adc_turbidity"].notna() & ~df["turbidity_adc_valid"]).sum()
+        (df["adc_turbidity"].isna() | ~df["turbidity_adc_valid"]).sum()
     )
     if jumlah_adc_invalid:
         st.caption(
-            f"{jumlah_adc_invalid} pembacaan ADC turbidity jenuh/rendah "
+            f"{jumlah_adc_invalid} sampel turbidity tidak valid/NULL "
             "dikecualikan dari grafik indeks; data sensor lain tetap ditampilkan."
         )
 
@@ -259,24 +278,42 @@ def tampilkan_dashboard() -> None:
     riwayat = df.copy()
     if sembunyikan_adc_invalid:
         riwayat = riwayat[
-            riwayat["adc_turbidity"].isna() | riwayat["turbidity_adc_valid"]
+            riwayat["adc_turbidity"].notna() & riwayat["turbidity_adc_valid"]
         ]
 
-    riwayat["status_turbidity"] = riwayat.apply(
+    riwayat["status_turbidity_tampil"] = riwayat.apply(
         lambda baris: kategori_turbidity(
-            baris["adc_turbidity"], baris["turbidity_index"]
+            baris["adc_turbidity"],
+            baris["turbidity_index"],
+            baris.get("turbidity_status"),
         ),
         axis=1,
     )
     riwayat = riwayat[
         [
-            "waktu_wib", "device_id", "ph", "tds_ppm", "suhu_c",
-            "adc_turbidity", "turbidity_index", "status_turbidity", "ph_warning",
+            "waktu_wib",
+            "device_id",
+            "ph",
+            "tds_ppm",
+            "suhu_c",
+            "adc_turbidity",
+            "turbidity_voltage_ao",
+            "turbidity_index",
+            "status_turbidity_tampil",
+            "ph_warning",
         ]
     ].copy()
     riwayat.columns = [
-        "Waktu (WIB)", "Perangkat", "pH", "TDS (ppm)", "Suhu (°C)",
-        "ADC Turbidity", "Indeks Turbidity (%)", "Status Turbidity", "Peringatan pH",
+        "Waktu (WIB)",
+        "Perangkat",
+        "pH",
+        "TDS (ppm)",
+        "Suhu (°C)",
+        "ADC Turbidity",
+        "Tegangan AO (V)",
+        "Indeks Turbidity (%)",
+        "Status Turbidity",
+        "Peringatan pH",
     ]
     riwayat = riwayat.sort_values("Waktu (WIB)", ascending=False)
     st.dataframe(riwayat, hide_index=True, use_container_width=True)
@@ -288,9 +325,8 @@ def tampilkan_dashboard() -> None:
     )
 
     st.caption(
-        "Indeks turbidity adalah skala relatif hasil kalibrasi sensor, bukan NTU. "
-        "Dashboard tidak membuktikan kelayakan air minum. "
-        "Nilai pH masih menggunakan parameter kalibrasi pada firmware ESP32."
+        "Indeks turbidity adalah skala relatif hasil kalibrasi sensor (BERSIH ≤ 21%, KERUH > 21%), bukan NTU. "
+        "Dashboard tidak membuktikan kelayakan air minum."
     )
 
 
