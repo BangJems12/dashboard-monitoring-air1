@@ -1,0 +1,5 @@
+cluster,label_cluster,kategori_kondisi,jumlah_data,persentase,avg_suhu_c,std_suhu_c,avg_ph,std_ph,avg_tds_ppm,std_tds_ppm,avg_turbidity,std_turbidity
+0,C0: Normal - Hangat Stabil,Normal,8428,46.72,27.706,0.277,7.396,0.135,150.508,7.129,32.29,0.46
+1,C1: Anomali - Deviasi Kekeruhan,Anomali,7,0.04,28.054,0.056,7.21,0.527,163.654,1.162,3.503,3.392
+2,C2: Normal - Sejuk (pH Basa Ringan),Normal,7813,43.31,27.23,0.245,7.586,0.169,153.38,7.586,32.272,0.436
+3,C3: Waspada - Fluktuasi TDS Rendah,Waspada,1792,9.93,27.011,0.516,7.21,0.086,88.746,19.817,32.328,0.603
