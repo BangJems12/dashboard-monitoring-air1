@@ -1,5 +1,9 @@
-"""Dashboard read-only kualitas air: ESP32 -> Supabase -> Streamlit."""
+"""Dashboard read-only kualitas air:
+1. Real-Time: ESP32 -> Supabase -> Streamlit
+2. Big Data Analytics: Hadoop HDFS -> Apache Spark (MLlib K-Means) -> Streamlit
+"""
 
+import os
 import pandas as pd
 import requests
 import streamlit as st
@@ -11,24 +15,21 @@ st.set_page_config(
 )
 
 st.title("💧 Dashboard Monitoring Kualitas Air")
-st.caption("Smart Green Campus FILKOM | ESP32 → Supabase PostgreSQL → Streamlit")
+st.caption(
+    "Smart Green Campus FILKOM | ESP32 → Supabase PostgreSQL → Hadoop HDFS & Apache Spark → Streamlit"
+)
 
-# Gunakan publishable key; jangan masukkan service_role atau sb_secret_ ke dashboard.
-try:
-    SUPABASE_URL = str(st.secrets["SUPABASE_URL"]).strip().rstrip("/")
-    SUPABASE_KEY = str(st.secrets["SUPABASE_KEY"]).strip()
-except (KeyError, FileNotFoundError):
-    st.error(
-        "Secrets belum dikonfigurasi. Isi SUPABASE_URL dan SUPABASE_KEY "
-        "melalui .streamlit/secrets.toml atau Streamlit Community Cloud."
-    )
-    st.stop()
-
-if not SUPABASE_URL.startswith("https://") or not SUPABASE_KEY.startswith(
-    "sb_publishable_"
-):
-    st.error("Gunakan URL proyek Supabase (https://) dan publishable key (sb_publishable_).")
-    st.stop()
+# Lokasi folder hasil analisis Apache Spark (prioritas folder data_spark/ di repo)
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+CANDIDATE_SPARK_DIRS = [
+    os.path.join(BASE_DIR, "data_spark"),
+    "/mnt/hadoop_storage/skripsi_air/analytics_export",
+    "/tmp/data_spark",
+]
+SPARK_DATA_DIR = next(
+    (d for d in CANDIDATE_SPARK_DIRS if os.path.exists(os.path.join(d, "ringkasan_kpi.csv"))),
+    os.path.join(BASE_DIR, "data_spark"),
+)
 
 DEVICE_ID = "esp32-01"
 KOLOM_NUMERIK = [
@@ -41,15 +42,35 @@ KOLOM_NUMERIK = [
     "turbidity_index",
 ]
 
+
 # Gunakan Session agar koneksi ke Supabase lebih cepat saat refresh 1 detik
 @st.cache_resource
-def get_http_session() -> requests.Session:
+def get_http_session(supabase_key: str) -> requests.Session:
     session = requests.Session()
     session.headers.update({
-        "apikey": SUPABASE_KEY,
+        "apikey": supabase_key,
         "Accept": "application/json",
     })
     return session
+
+
+@st.cache_data
+def load_spark_analytics(data_dir: str):
+    """Membaca 7 file CSV hasil pemrosesan Apache Spark MLlib K-Means."""
+    kpi = pd.read_csv(os.path.join(data_dir, "ringkasan_kpi.csv")).iloc[0]
+    df_eval_1m = pd.read_csv(os.path.join(data_dir, "evaluasi_kmeans_1m.csv"))
+    df_eval_5m = pd.read_csv(os.path.join(data_dir, "evaluasi_kmeans_5m.csv"))
+    df_centroid = pd.read_csv(os.path.join(data_dir, "centroid_kmeans_k4.csv"))
+    df_titik = pd.read_csv(os.path.join(data_dir, "distribusi_titik_cluster.csv"))
+    df_tren = pd.read_csv(
+        os.path.join(data_dir, "tren_per_jam.csv"),
+        parse_dates=["waktu_jam"],
+    )
+    df_hasil = pd.read_csv(
+        os.path.join(data_dir, "hasil_clustering_1m.csv"),
+        parse_dates=["waktu_awal", "waktu_akhir"],
+    )
+    return kpi, df_eval_1m, df_eval_5m, df_centroid, df_titik, df_tren, df_hasil
 
 
 st.sidebar.header("Pengaturan Dashboard")
@@ -75,10 +96,10 @@ st.sidebar.caption(
 )
 
 
-def ambil_data(limit: int) -> pd.DataFrame:
+def ambil_data(supabase_url: str, supabase_key: str, limit: int) -> pd.DataFrame:
     """Baca data sensor melalui REST API dengan izin SELECT/RLS."""
-    session = get_http_session()
-    endpoint = f"{SUPABASE_URL}/rest/v1/monitoring_air"
+    session = get_http_session(supabase_key)
+    endpoint = f"{supabase_url}/rest/v1/monitoring_air"
     params = {
         "select": (
             "id,device_id,waktu,suhu_c,ph,tds_ppm,ph_warning,"
@@ -170,8 +191,25 @@ def grafik(df: pd.DataFrame, kolom: str, judul: str, satuan: str) -> None:
 
 
 def tampilkan_dashboard() -> None:
+    # Gunakan publishable key; jangan masukkan service_role atau sb_secret_ ke dashboard.
     try:
-        df = ambil_data(banyak_data)
+        supabase_url = str(st.secrets["SUPABASE_URL"]).strip().rstrip("/")
+        supabase_key = str(st.secrets["SUPABASE_KEY"]).strip()
+    except (KeyError, FileNotFoundError):
+        st.error(
+            "Secrets belum dikonfigurasi. Isi SUPABASE_URL dan SUPABASE_KEY "
+            "melalui .streamlit/secrets.toml atau Streamlit Community Cloud."
+        )
+        return
+
+    if not supabase_url.startswith("https://") or not supabase_key.startswith(
+        "sb_publishable_"
+    ):
+        st.error("Gunakan URL proyek Supabase (https://) dan publishable key (sb_publishable_).")
+        return
+
+    try:
+        df = ambil_data(supabase_url, supabase_key, banyak_data)
     except requests.HTTPError as exc:
         kode = exc.response.status_code if exc.response is not None else "?"
         st.error(f"Gagal mengambil data Supabase (HTTP {kode}).")
@@ -330,11 +368,257 @@ def tampilkan_dashboard() -> None:
     )
 
 
-if otomatis:
-    if hasattr(st, "fragment"):
-        st.fragment(run_every=f"{interval_refresh}s")(tampilkan_dashboard)()
+def tampilkan_analisis_spark() -> None:
+    """Menampilkan hasil pemrosesan Big Data Hadoop HDFS & Apache Spark K-Means."""
+    if not os.path.exists(os.path.join(SPARK_DATA_DIR, "ringkasan_kpi.csv")):
+        st.warning(
+            "Folder `data_spark/` belum ditemukan pada repositori GitHub. "
+            "Unggah ketujuh file CSV hasil analisis Apache Spark ke folder `data_spark/` terlebih dahulu."
+        )
+        return
+
+    kpi, df_eval_1m, df_eval_5m, df_centroid, df_titik, df_tren, df_hasil = load_spark_analytics(
+        SPARK_DATA_DIR
+    )
+
+    st.caption(
+        "Pipeline Big Data: Hadoop HDFS (`/user/DataAir`) → Apache Spark MLlib (K-Means Clustering) → Streamlit"
+    )
+
+    # 1. Kartu KPI Utama
+    c1, c2, c3, c4, c5 = st.columns(5)
+    c1.metric("Dataset Mentah (1 Detik)", f"{int(kpi['total_rekaman_mentah']):,} baris")
+    c2.metric("Agregasi (1 Menit)", f"{int(kpi['total_rekaman_1menit']):,} baris", "-98.21% reduksi")
+    c3.metric("Titik Monitoring Aktif", f"{int(kpi['jumlah_titik_aktif'])} Titik")
+    c4.metric(
+        "Cluster Optimal (K)",
+        f"K = {int(kpi['k_optimal'])}",
+        f"Silhouette: {kpi['silhouette_k4']:.4f}",
+    )
+    c5.metric("Memenuhi Baku Mutu", f"{kpi['persen_memenuhi_baku_mutu']:.2f}%")
+
+    st.divider()
+
+    # 2. Evaluasi Penentuan Jumlah Cluster Optimal (K = 2..6)
+    st.subheader("1. Evaluasi K-Means Clustering (Elbow Method & Silhouette Score)")
+    pilih_interval = st.radio(
+        "Pilih skenario interval agregasi evaluasi:",
+        [
+            "Interval 1 Menit (Dataset Utama - 18.040 baris)",
+            "Interval 5 Menit (Pembanding - 3.660 baris)",
+        ],
+        horizontal=True,
+    )
+    df_eval_aktif = df_eval_1m if "1 Menit" in pilih_interval else df_eval_5m
+
+    col_elbow, col_sil = st.columns(2)
+    with col_elbow:
+        st.markdown("**Kurva Elbow Method (WSSSE)**")
+        st.line_chart(
+            df_eval_aktif,
+            x="k",
+            y="wssse",
+            x_label="Jumlah Cluster (K)",
+            y_label="WSSSE",
+            height=260,
+        )
+    with col_sil:
+        st.markdown("**Kurva Silhouette Score**")
+        st.line_chart(
+            df_eval_aktif,
+            x="k",
+            y="silhouette_score",
+            x_label="Jumlah Cluster (K)",
+            y_label="Silhouette Score",
+            height=260,
+        )
+
+    st.dataframe(df_eval_aktif, hide_index=True, use_container_width=True)
+
+    st.divider()
+
+    # 3. Profil Centroid K = 4
+    st.subheader("2. Profil Centroid & Interpretasi Kualitas Air (K = 4)")
+    df_centroid_tampil = df_centroid[
+        [
+            "cluster",
+            "label_cluster",
+            "kategori_kondisi",
+            "jumlah_data",
+            "persentase",
+            "avg_suhu_c",
+            "avg_ph",
+            "avg_tds_ppm",
+            "avg_turbidity",
+        ]
+    ].copy()
+    df_centroid_tampil.columns = [
+        "Cluster",
+        "Label Karakteristik",
+        "Kategori",
+        "Jumlah Sampel",
+        "Proporsi (%)",
+        "Rata-rata Suhu (°C)",
+        "Rata-rata pH",
+        "Rata-rata TDS (ppm)",
+        "Rata-rata Turbidity (%)",
+    ]
+    st.dataframe(df_centroid_tampil, hide_index=True, use_container_width=True)
+
+    col_scat1, col_scat2 = st.columns(2)
+    with col_scat1:
+        st.markdown("**Sebaran Cluster: TDS (ppm) vs pH**")
+        st.scatter_chart(
+            df_hasil,
+            x="tds_ppm",
+            y="ph",
+            color="label_cluster",
+            x_label="TDS (ppm)",
+            y_label="pH",
+            height=300,
+        )
+    with col_scat2:
+        st.markdown("**Sebaran Cluster: Suhu (°C) vs Turbidity (%)**")
+        st.scatter_chart(
+            df_hasil,
+            x="suhu_c",
+            y="turbidity_index",
+            color="label_cluster",
+            x_label="Suhu (°C)",
+            y_label="Indeks Turbidity (%)",
+            height=300,
+        )
+
+    st.divider()
+
+    # 4. Distribusi Cluster Berdasarkan Titik Monitoring
+    st.subheader("3. Distribusi Cluster Berdasarkan Titik Monitoring")
+    col_t1, col_t2 = st.columns([1.2, 1])
+    with col_t1:
+        pivot_titik = df_titik.pivot_table(
+            index="titik_monitoring",
+            columns="label_cluster",
+            values="jumlah_data",
+            fill_value=0,
+        )
+        st.bar_chart(pivot_titik, height=300)
+    with col_t2:
+        df_titik_tampil = df_titik[
+            [
+                "titik_monitoring",
+                "device_id",
+                "label_cluster",
+                "jumlah_data",
+                "avg_suhu_c",
+                "avg_ph",
+                "avg_tds_ppm",
+                "avg_turbidity",
+            ]
+        ].copy()
+        df_titik_tampil.columns = [
+            "Titik Monitoring",
+            "Perangkat",
+            "Cluster",
+            "Jumlah Sampel",
+            "Suhu (°C)",
+            "pH",
+            "TDS (ppm)",
+            "Turbidity (%)",
+        ]
+        st.dataframe(df_titik_tampil, hide_index=True, use_container_width=True)
+
+    st.divider()
+
+    # 5. Tren Historis Per Jam & Eksplorasi Hasil Clustering
+    st.subheader("4. Tren Kualitas Air Per Jam & Eksplorasi Data Clustering")
+    daftar_titik = ["Semua Titik"] + sorted(df_hasil["titik_monitoring"].unique().tolist())
+    daftar_kondisi = ["Semua Kategori"] + sorted(df_hasil["kategori_kondisi"].unique().tolist())
+
+    f1, f2 = st.columns(2)
+    pilih_titik = f1.selectbox("Filter Titik Monitoring:", daftar_titik)
+    pilih_kondisi = f2.selectbox("Filter Kategori Kondisi:", daftar_kondisi)
+
+    df_tren_filt = df_tren.copy()
+    df_hasil_filt = df_hasil.copy()
+
+    if pilih_titik != "Semua Titik":
+        df_tren_filt = df_tren_filt[df_tren_filt["titik_monitoring"] == pilih_titik]
+        df_hasil_filt = df_hasil_filt[df_hasil_filt["titik_monitoring"] == pilih_titik]
+
+    if pilih_kondisi != "Semua Kategori":
+        df_hasil_filt = df_hasil_filt[df_hasil_filt["kategori_kondisi"] == pilih_kondisi]
+
+    t_col1, t_col2 = st.columns(2)
+    with t_col1:
+        st.markdown("**Tren Rata-rata TDS Per Jam (ppm)**")
+        st.line_chart(
+            df_tren_filt,
+            x="waktu_jam",
+            y="tds_ppm",
+            color="titik_monitoring",
+            x_label="Waktu (Jam)",
+            y_label="TDS (ppm)",
+            height=240,
+        )
+    with t_col2:
+        st.markdown("**Tren Rata-rata pH Per Jam**")
+        st.line_chart(
+            df_tren_filt,
+            x="waktu_jam",
+            y="ph",
+            color="titik_monitoring",
+            x_label="Waktu (Jam)",
+            y_label="pH",
+            height=240,
+        )
+
+    st.markdown(
+        f"**Tabel Hasil Clustering (Menampilkan {len(df_hasil_filt):,} rekaman agregasi 1 menit)**"
+    )
+    kolom_tampil = [
+        "id_pengukuran",
+        "titik_monitoring",
+        "waktu_awal",
+        "suhu_c",
+        "ph",
+        "tds_ppm",
+        "turbidity_index",
+        "label_cluster",
+        "kategori_kondisi",
+        "status_baku_mutu",
+    ]
+    st.dataframe(
+        df_hasil_filt[kolom_tampil].head(500),
+        hide_index=True,
+        use_container_width=True,
+    )
+    st.download_button(
+        "⬇️ Unduh Hasil Analisis Clustering Spark (CSV)",
+        data=df_hasil_filt[kolom_tampil].to_csv(index=False).encode("utf-8-sig"),
+        file_name="hasil_kmeans_clustering_spark.csv",
+        mime="text/csv",
+    )
+
+
+# ==============================================================================
+# NAVIGASI UTAMA 2 TAB
+# ==============================================================================
+tab_realtime, tab_analytics = st.tabs(
+    [
+        "📡 Monitoring Real-Time (Supabase)",
+        "📊 Analisis Historis & K-Means Clustering (Hadoop & Spark)",
+    ]
+)
+
+with tab_realtime:
+    if otomatis:
+        if hasattr(st, "fragment"):
+            st.fragment(run_every=f"{interval_refresh}s")(tampilkan_dashboard)()
+        else:
+            st.warning("Versi Streamlit belum mendukung st.fragment; memakai mode manual.")
+            tampilkan_dashboard()
     else:
-        st.warning("Versi Streamlit belum mendukung st.fragment; memakai mode manual.")
         tampilkan_dashboard()
-else:
-    tampilkan_dashboard()
+
+with tab_analytics:
+    tampilkan_analisis_spark()
