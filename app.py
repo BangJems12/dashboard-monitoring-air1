@@ -19,16 +19,17 @@ st.caption(
     "Smart Green Campus FILKOM | ESP32 → Supabase PostgreSQL → Hadoop HDFS & Apache Spark → Streamlit"
 )
 
-# Lokasi folder hasil analisis Apache Spark (prioritas folder data_spark/ di repo)
+# Lokasi folder hasil analisis Apache Spark (mendukung subfolder data_spark/ maupun root repo)
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CANDIDATE_SPARK_DIRS = [
     os.path.join(BASE_DIR, "data_spark"),
+    BASE_DIR,
     "/mnt/hadoop_storage/skripsi_air/analytics_export",
     "/tmp/data_spark",
 ]
 SPARK_DATA_DIR = next(
     (d for d in CANDIDATE_SPARK_DIRS if os.path.exists(os.path.join(d, "ringkasan_kpi.csv"))),
-    os.path.join(BASE_DIR, "data_spark"),
+    BASE_DIR,
 )
 
 DEVICE_ID = "esp32-01"
@@ -372,8 +373,7 @@ def tampilkan_analisis_spark() -> None:
     """Menampilkan hasil pemrosesan Big Data Hadoop HDFS & Apache Spark K-Means."""
     if not os.path.exists(os.path.join(SPARK_DATA_DIR, "ringkasan_kpi.csv")):
         st.warning(
-            "Folder `data_spark/` belum ditemukan pada repositori GitHub. "
-            "Unggah ketujuh file CSV hasil analisis Apache Spark ke folder `data_spark/` terlebih dahulu."
+            "File CSV hasil analisis Apache Spark (`ringkasan_kpi.csv`, dll.) belum ditemukan pada repositori GitHub."
         )
         return
 
