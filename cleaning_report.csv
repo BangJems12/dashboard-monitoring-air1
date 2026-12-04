@@ -1,0 +1,10 @@
+lokasi,aturan,baris_sebelum,baris_sesudah,keterangan
+(semua),1. loading,468823,468823,hdfs:///water-monitoring/raw/junction_2026-11-17_2026-11-23/
+(semua),1. loading,540000,540000,hdfs:///water-monitoring/raw/lantai_7_2026-11-23_2026-11-29/
+(semua),2a. hapus baris kosong pada kolom kunci,1008823,1008823,"kolom: id,device_id,waktu,ph,tds_ppm,suhu_c,turbidity_index"
+(semua),2b. hapus duplikasi device_id+waktu,1008823,1008823,""
+(semua),2c. hapus kolom status tanpa variasi,1008823,1008823,"ph_warning, turbidity_status"
+(semua),2d. hapus nilai tidak valid teknis,1008823,1008823,"suhu=-127/85 (error DS18B20), pH di luar 0-14, TDS<0, turbidity<0"
+(semua),2e. baris curiga (hanya ditandai),1008823,1008823,"0 baris ditandai, tidak dihapus"
+(semua),3. filter device_id dikenali (esp32-01/esp32-02),1008823,1008823,lokasi diturunkan dari device_id
+(semua),4. buang baris dengan timestamp tidak terbaca,1008823,1008823,""
