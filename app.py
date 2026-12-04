@@ -41,6 +41,8 @@ def fetch_realtime(device_id, limit):
     df = pd.DataFrame(r.json())
     if df.empty:
         return df
+    for _c in ("ph", "tds_ppm", "suhu_c", "turbidity_index"):
+        df[_c] = pd.to_numeric(df[_c], errors="coerce") if _c in df.columns else float("nan")
     df["waktu"] = pd.to_datetime(df["waktu"], utc=True).dt.tz_convert("Asia/Jakarta").dt.tz_localize(None)
     return df.sort_values("waktu")
 
@@ -84,7 +86,10 @@ with tabs[0]:
             st.caption(f"Pembacaan terakhir: {last['waktu']:%d %b %Y %H:%M:%S} WIB")
             cols = st.columns(4)
             for c, (k, (lab, col)) in zip(cols, PARAM.items()):
-                c.metric(lab, f"{last[col]:.2f}")
+                v = last[col]
+                c.metric(lab, "—" if pd.isna(v) else f"{v:.2f}")
+                if pd.isna(v):
+                    c.caption("Nilai kosong (NULL) pada pembacaan terakhir")
             st.line_chart(df.set_index("waktu")[[v[1] for v in PARAM.values()]].rename(columns={v[1]: v[0] for v in PARAM.values()}))
 
 with tabs[1]:
