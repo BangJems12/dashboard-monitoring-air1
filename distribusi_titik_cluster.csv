@@ -1,7 +1,0 @@
-titik_monitoring,device_id,cluster,label_cluster,kategori_kondisi,jumlah_data,avg_suhu_c,avg_ph,avg_tds_ppm,avg_turbidity
-Titik_1,esp32-01,0,C0: Normal - Hangat Stabil,Normal,3322,27.798,7.421,154.271,32.294
-Titik_1,esp32-01,1,C1: Anomali - Deviasi Kekeruhan,Anomali,7,28.054,7.21,163.654,3.503
-Titik_1,esp32-01,2,C2: Normal - Sejuk (pH Basa Ringan),Normal,2911,27.265,7.661,158.205,32.261
-Titik_1,esp32-01,3,C3: Waspada - Fluktuasi TDS Rendah,Waspada,1792,27.011,7.21,88.746,32.328
-Titik_2,esp32-02,0,C0: Normal - Hangat Stabil,Normal,5106,27.646,7.38,148.059,32.287
-Titik_2,esp32-02,2,C2: Normal - Sejuk (pH Basa Ringan),Normal,4902,27.209,7.542,150.515,32.279
