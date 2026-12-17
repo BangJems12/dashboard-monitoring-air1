@@ -34,5 +34,6 @@ jobs:
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          PYTHONUNBUFFERED: "1"
           MAKS_JAM: ${{ inputs.maks_jam || '48' }}
         run: python pipeline/jalankan.py
