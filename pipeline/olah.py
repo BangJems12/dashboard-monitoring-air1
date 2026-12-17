@@ -15,7 +15,7 @@ def bersihkan_data(df: pd.DataFrame) -> pd.DataFrame:
     if df.empty:
         return df
     df = df.drop_duplicates(subset=["id"]).drop_duplicates(subset=["device_id", "waktu"])
-    df["waktu"] = pd.to_datetime(df["waktu"], utc=True, errors="coerce")
+    df["waktu"] = pd.to_datetime(df["waktu"], utc=True, format="ISO8601", errors="coerce")
     for col in NUMERIC_COLS:
         df[col] = pd.to_numeric(df[col], errors="coerce")
     df = df.dropna(subset=["waktu"] + NUMERIC_COLS)
