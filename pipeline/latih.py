@@ -1,5 +1,6 @@
 import os
 import json
+import time
 import joblib
 import requests
 import numpy as np
@@ -26,7 +27,7 @@ FITUR_33 = [
 
 
 def ambil_data_mentah() -> pd.DataFrame:
-    """Ambil seluruh data mentah dari Supabase (tabel monitoring_air)."""
+    """Ambil seluruh data mentah dari Supabase (monitoring_air) dengan keyset pagination."""
     url = os.environ["SUPABASE_URL"].rstrip("/")
     key = os.environ["SUPABASE_SERVICE_ROLE_KEY"]
     headers = {
@@ -35,18 +36,43 @@ def ambil_data_mentah() -> pd.DataFrame:
     }
 
     rows = []
-    offset = 0
-    limit = 1000
+    last_id = 0
+    limit = 500
     print("Mengambil data dari Supabase (monitoring_air)...")
+
     while True:
-        params = {"order": "id.asc", "limit": limit, "offset": offset}
-        r = requests.get(f"{url}/rest/v1/monitoring_air", headers=headers, params=params, timeout=60)
-        r.raise_for_status()
-        batch = r.json()
+        params = {
+            "order": "id.asc",
+            "limit": limit,
+            "id": f"gt.{last_id}",
+        }
+
+        for percobaan in range(1, 4):
+            try:
+                r = requests.get(
+                    f"{url}/rest/v1/monitoring_air",
+                    headers=headers,
+                    params=params,
+                    timeout=60,
+                )
+                r.raise_for_status()
+                batch = r.json()
+                break
+            except requests.RequestException as e:
+                print(f"Gagal mengambil batch id > {last_id} (percobaan {percobaan}/3): {e}")
+                if percobaan == 3:
+                    raise
+                time.sleep(3 * percobaan)
+
+        if not batch:
+            break
+
         rows.extend(batch)
+        last_id = batch[-1]["id"]
+        print(f"Terkumpul {len(rows)} baris (id terakhir: {last_id})")
+
         if len(batch) < limit:
             break
-        offset += limit
 
     print(f"Total baris mentah diterima: {len(rows)}")
     return pd.DataFrame(rows)
