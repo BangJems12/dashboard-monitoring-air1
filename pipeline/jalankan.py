@@ -1,195 +1,205 @@
-import os
+"""Pipeline Monitoring Air Minum (dijalankan GitHub Actions setiap jam).
+
+Setiap eksekusi hanya memproses jam yang belum diproses:
+  1. membaca jam terakhir pada hasil_per_jam untuk setiap perangkat,
+  2. mengambil data mentah sejak jam tersebut dari monitoring_air (per jendela 6 jam, memakai indeks device_id, waktu),
+  3. membersihkan data, meringkas per jam, dan mengklasifikasikan dengan model terpilih,
+  4. menyimpan hasil per jam, menyusun ulang agregasi harian tanggal yang terdampak, lalu mencatat log.
+Pipeline berhenti dengan status gagal bila ada data yang tidak terbaca, sehingga tidak ada data yang terlewat.
+
+Variabel lingkungan: SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY,
+MAKS_JAM (jam per perangkat per eksekusi, bawaan 48), JAM_ULANG (bawaan 2).
+"""
 import json
+import os
+import sys
 import time
-from datetime import datetime, timezone
+
 import joblib
-import requests
 import pandas as pd
+import requests
 
-from olah import bersihkan_data, ringkas_per_jam, NUMERIC_COLS
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from olah import LOKASI_MAP, NUMERIC_COLS, bersihkan_data, ringkas_per_jam, susun_agregasi_harian  # noqa: E402
 
-FITUR_33 = [
-    f"{col}_{stat}"
-    for col in NUMERIC_COLS
-    for stat in ("mean", "min", "max", "std")
-] + ["kelengkapan"]
-
-
-def get_env():
-    url = os.environ["SUPABASE_URL"].rstrip("/")
-    key = os.environ["SUPABASE_SERVICE_ROLE_KEY"]
-    headers = {
-        "apikey": key,
-        "Authorization": f"Bearer {key}",
-        "Content-Type": "application/json",
-    }
-    return url, headers
+AKAR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+WIB = "Asia/Jakarta"
+MAKS_JAM = int(os.environ.get("MAKS_JAM") or 48)
+JAM_ULANG = int(os.environ.get("JAM_ULANG") or 2)
+SUBJENDELA = pd.Timedelta(hours=6)
+BATAS_LT7 = pd.Timestamp("2026-11-23 13:30", tz=WIB)  # subbab 5.1.4
 
 
-def fetch_all(table: str, params_awal: dict = None) -> list:
-    """Ambil seluruh data dari Supabase menggunakan keyset pagination (anti-timeout offset)."""
-    url, headers = get_env()
+class Supabase:
+    def __init__(self):
+        self.url = os.environ["SUPABASE_URL"].rstrip("/")
+        key = os.environ.get("SUPABASE_SERVICE_ROLE_KEY") or os.environ["SUPABASE_SERVICE_KEY"]
+        self.hdr = {"apikey": key, "Authorization": f"Bearer {key}", "Content-Type": "application/json"}
 
-    rows = []
-    last_id = 0
-    limit = 500
-    batch_gagal = 0
-    base_params = dict(params_awal) if params_awal else {}
-
-    while True:
-        params = dict(base_params)
-        params["order"] = "id.asc"
-        params["limit"] = limit
-        params["id"] = f"gt.{last_id}"
-
-        batch = None
-        for percobaan in range(1, 4):
+    def _minta(self, metode, tabel, params=None, body=None, prefer=None):
+        hdr = dict(self.hdr, **({"Prefer": prefer} if prefer else {}))
+        for coba in range(5):
             try:
-                r = requests.get(
-                    f"{url}/rest/v1/{table}",
-                    headers=headers,
-                    params=params,
-                    timeout=60,
-                )
-                if r.status_code >= 400:
-                    print(f"Detail error Supabase ({r.status_code}): {r.text}")
-                r.raise_for_status()
-                batch = r.json()
-                break
+                r = requests.request(metode, f"{self.url}/rest/v1/{tabel}", headers=hdr, params=params,
+                                     data=None if body is None else json.dumps(body, default=str), timeout=90)
+                if r.status_code < 400:
+                    return r
+                pesan = f"{r.status_code} {r.text[:300]}"
+                if r.status_code < 500:  # kesalahan permintaan, tidak perlu diulang
+                    break
             except requests.RequestException as e:
-                print(f"Gagal mengambil {table} id > {last_id} (percobaan {percobaan}/3): {e}")
-                time.sleep(3 * percobaan)
+                pesan = repr(e)
+            print(f"  {metode} {tabel} gagal (percobaan {coba + 1}/5): {pesan}")
+            time.sleep(min(60, 5 * 2 ** coba))
+        raise RuntimeError(f"{metode} {tabel} gagal: {pesan}")
 
-        if batch is None:
-            batch_gagal += 1
-            print(f"PERINGATAN: Melewati batch id > {last_id} sampai {last_id + limit}")
-            last_id += limit
-            if batch_gagal >= 5:
-                print("Terlalu banyak batch gagal berturut-turut, berhenti mengambil data.")
+    def get(self, tabel, params, batas=None):
+        """Membaca seluruh baris yang cocok (atau paling banyak `batas` baris) per halaman 1.000 baris."""
+        hasil = []
+        while batas is None or len(hasil) < batas:
+            n = 1000 if batas is None else min(1000, batas - len(hasil))
+            d = self._minta("GET", tabel, dict(params, limit=n, offset=len(hasil))).json()
+            hasil += d
+            if len(d) < n:
                 break
+        return hasil
+
+    def upsert(self, tabel, baris, kunci):
+        for i in range(0, len(baris), 200):
+            self._minta("POST", tabel, {"on_conflict": kunci}, baris[i:i + 200],
+                        "resolution=merge-duplicates,return=minimal")
+
+    def insert(self, tabel, baris):
+        self._minta("POST", tabel, None, baris, "return=minimal")
+
+    def kolom(self):
+        """Daftar kolom setiap tabel dari skema OpenAPI PostgREST (None bila tidak tersedia)."""
+        try:
+            r = requests.get(f"{self.url}/rest/v1/", headers=dict(self.hdr, Accept="application/openapi+json"), timeout=60)
+            r.raise_for_status()
+            return {t: set(d.get("properties", {})) for t, d in r.json().get("definitions", {}).items()}
+        except Exception as e:
+            print("Skema tabel tidak terbaca, semua kolom dikirim:", e)
+            return None
+
+
+def iso_utc(t):
+    return t.tz_convert("UTC").isoformat()
+
+
+def saring(baris, tabel, kolom):
+    if not kolom or tabel not in kolom:
+        return baris
+    return [{k: v for k, v in r.items() if k in kolom[tabel]} for r in baris]
+
+
+def bersih_json(df):
+    return json.loads(df.to_json(orient="records", date_format="iso"))
+
+
+def jendela(db, dev, batas):
+    """Jam awal dan akhir (WIB) yang perlu diproses untuk satu perangkat, atau None bila tidak ada data baru."""
+    akhir = db.get("hasil_per_jam", {"select": "jam", "device_id": f"eq.{dev}", "order": "jam.desc"}, batas=1)
+    dari = pd.Timestamp(akhir[0]["jam"]).tz_convert(WIB) + pd.Timedelta(hours=1) if akhir else pd.Timestamp("2000-01-01", tz=WIB)
+    berikut = db.get("monitoring_air", {"select": "waktu", "device_id": f"eq.{dev}", "order": "waktu.asc",
+                                        "waktu": f"gte.{iso_utc(dari)}"}, batas=1)
+    if not berikut:
+        return None
+    jam_berikut = pd.to_datetime(berikut[0]["waktu"], utc=True, format="ISO8601").tz_convert(WIB).floor("h")
+    mulai = jam_berikut
+    if akhir and jam_berikut <= dari:  # tidak ada jeda: proses ulang jam terakhir untuk data yang terlambat masuk
+        mulai = dari - pd.Timedelta(hours=JAM_ULANG)
+    selesai = min(batas, mulai + pd.Timedelta(hours=MAKS_JAM))
+    return (mulai, selesai) if mulai < selesai else None
+
+
+def ambil_mentah(db, dev, mulai, selesai):
+    kol = "id,device_id,waktu," + ",".join(NUMERIC_COLS)
+    hasil, t = [], mulai
+    while t < selesai:
+        u = min(selesai, t + SUBJENDELA)
+        hasil += db.get("monitoring_air", {"select": kol, "device_id": f"eq.{dev}",
+                                           "and": f"(waktu.gte.{iso_utc(t)},waktu.lt.{iso_utc(u)})",
+                                           "order": "waktu.asc,id.asc"})
+        t = u
+    return pd.DataFrame(hasil)
+
+
+def proses(db, model, info, sekarang=None):
+    sekarang = sekarang or pd.Timestamp.now(tz=WIB)
+    batas = sekarang.floor("h")  # jam yang sedang berjalan belum diproses
+    fitur = info.get("features")
+    nama_model = info.get("model_name", "RandomForest")
+    kolom = db.kolom()
+    c = {"jam_diproses": 0, "baris_mentah": 0, "hari_diperbarui": 0, "detail": {}}
+    terdampak, batas_dev = {}, {}
+    for dev in LOKASI_MAP:
+        j = jendela(db, dev, batas)
+        if j is None:
             continue
-
-        batch_gagal = 0
-        if not batch:
-            break
-
-        rows.extend(batch)
-        last_id = batch[-1]["id"]
-        print(f"Terkumpul {len(rows)} baris dari {table} (id terakhir: {last_id})")
-
-        if len(batch) < limit:
-            break
-
-    return rows
-
-
-def upsert_batch(table: str, records: list, on_conflict: str = None, batch_size: int = 200):
-    """Kirim data ke Supabase dalam potongan kecil."""
-    if not records:
-        return
-    url, headers = get_env()
-    req_headers = dict(headers)
-    req_headers["Prefer"] = "resolution=merge-duplicates"
-
-    params = {}
-    if on_conflict:
-        params["on_conflict"] = on_conflict
-
-    for i in range(0, len(records), batch_size):
-        chunk = records[i : i + batch_size]
-        r = requests.post(
-            f"{url}/rest/v1/{table}",
-            headers=req_headers,
-            params=params,
-            json=chunk,
-            timeout=60,
-        )
-        if r.status_code >= 400:
-            print(f"Detail error upsert {table} ({r.status_code}): {r.text}")
-        r.raise_for_status()
-
-
-def catat_log(status: str, pesan: str, jumlah_mentah: int = 0, jumlah_jam: int = 0):
-    """Catat status eksekusi ke tabel log_pipeline."""
-    url, headers = get_env()
-    payload = {
-        "waktu_eksekusi": datetime.now(timezone.utc).isoformat(),
-        "status": status,
-        "jumlah_data_mentah": int(jumlah_mentah),
-        "jumlah_hasil_jam": int(jumlah_jam),
-        "pesan": pesan,
-    }
-    try:
-        requests.post(f"{url}/rest/v1/log_pipeline", headers=headers, json=payload, timeout=30)
-    except Exception as e:
-        print(f"Gagal mencatat log_pipeline: {e}")
+        mulai, selesai = j
+        batas_dev[dev] = selesai - pd.Timedelta(hours=1)
+        mentah = ambil_mentah(db, dev, mulai, selesai)
+        print(f"{dev}: {mulai:%Y-%m-%d %H.%M} s.d. {selesai:%Y-%m-%d %H.%M} WIB, {len(mentah):,} baris mentah")
+        if mentah.empty:
+            continue
+        detik = bersihkan_data(mentah)
+        detik = detik[~((detik["device_id"] == "esp32-02") & (detik["detik_wib"] < BATAS_LT7))]
+        jam = ringkas_per_jam(detik)
+        if jam.empty:
+            continue
+        pred = model.predict(jam[fitur])
+        jam["prediksi_anomali"] = pred.astype(int)
+        jam["status"] = ["anomali" if p == 1 else "normal" for p in pred]
+        jam["prob_anomali"] = model.predict_proba(jam[fitur])[:, 1] if hasattr(model, "predict_proba") else None
+        jam["model"] = nama_model
+        jam["diproses_pada"] = pd.Timestamp.now(tz="UTC").isoformat()
+        rec = jam.copy()
+        rec["jam"] = rec["jam"].map(iso_utc)
+        db.upsert("hasil_per_jam", saring(bersih_json(rec), "hasil_per_jam", kolom), "device_id,jam")
+        c["jam_diproses"] += len(jam)
+        c["baris_mentah"] += len(mentah)
+        c["detail"][dev] = {"dari": str(mulai), "sampai": str(selesai), "baris": len(mentah), "jam": len(jam),
+                            "anomali": int(pred.sum())}
+        terdampak.setdefault(dev, set()).update(jam["tanggal"])
+    for r in db.get("agregasi_harian", {"select": "device_id,tanggal", "status": "eq.sementara"}):
+        terdampak.setdefault(r["device_id"], set()).add(str(r["tanggal"]))
+    for dev, tgl in terdampak.items():
+        hj = pd.DataFrame(db.get("hasil_per_jam", {"select": "*", "device_id": f"eq.{dev}",
+                                                   "tanggal": f"in.({','.join(sorted(tgl))})"}))
+        if hj.empty:
+            continue
+        for k in hj.columns:
+            if k.endswith(("_mean", "_min", "_max")) or k == "n_pengukuran":
+                hj[k] = pd.to_numeric(hj[k], errors="coerce")
+        hj["tanggal"] = hj["tanggal"].astype(str)
+        sampai = batas_dev.get(dev, batas - pd.Timedelta(hours=1))
+        ag = susun_agregasi_harian(hj, sampai + pd.Timedelta(hours=1))
+        ag["total_jam"], ag["jumlah_normal"], ag["jumlah_anomali"] = ag["jam_tercatat"], ag["jam_normal"], ag["jam_anomali"]
+        ag["diperbarui_pada"] = pd.Timestamp.now(tz="UTC").isoformat()
+        db.upsert("agregasi_harian", saring(bersih_json(ag), "agregasi_harian", kolom), "device_id,tanggal")
+        c["hari_diperbarui"] += len(ag)
+    return c
 
 
 def main():
-    print("Memulai Pipeline Monitoring Air Minum...")
-    raw = fetch_all("monitoring_air", {"order": "id.asc"})
-    print(f"Total baris mentah diterima: {len(raw)}")
-
-    if not raw:
-        catat_log("gagal", "Tidak ada data di tabel monitoring_air", 0, 0)
-        return
-
-    df_raw = pd.DataFrame(raw)
-    df_detik = bersihkan_data(df_raw)
-
-    # Hapus data Lantai 7 yang tumpang tindih sebelum 23 Nov 2026 13:30 WIB
-    batas_lt7 = pd.Timestamp("2026-11-23 13:30:00", tz="Asia/Jakarta")
-    tumpang_tindih = (df_detik["device_id"] == "esp32-02") & (df_detik["detik_wib"] < batas_lt7)
-    df_detik = df_detik[~tumpang_tindih]
-
-    jam_df = ringkas_per_jam(df_detik)
-    print(f"Total baris hasil per jam: {len(jam_df)}")
-
-    # Muat model Random Forest yang sudah dilatih
-    model = joblib.load("models/model.joblib")
-    with open("models/model_info.json", "r", encoding="utf-8") as f:
-        info = json.load(f)
-    fitur = info.get("features", FITUR_33)
-
-    # Prediksi anomali & isi kolom status (huruf kecil sesuai constraint)
-    jam_df["prediksi_anomali"] = model.predict(jam_df[fitur]).astype(int)
-    jam_df["status"] = jam_df["prediksi_anomali"].map({1: "anomali", 0: "normal"})
-
-    # Konversi kolom waktu ke string ISO agar aman untuk JSON Supabase
-    hasil_df = jam_df.copy()
-    if "jam" in hasil_df.columns:
-        hasil_df["jam"] = hasil_df["jam"].astype(str)
-    if "tanggal" in hasil_df.columns:
-        hasil_df["tanggal"] = hasil_df["tanggal"].astype(str)
-
-    records_jam = json.loads(hasil_df.to_json(orient="records"))
-    upsert_batch("hasil_per_jam", records_jam, on_conflict="device_id,jam")
-    print(f"Berhasil menyimpan {len(records_jam)} baris ke hasil_per_jam.")
-
-    # Agregasi harian
-    agregasi = (
-        jam_df.groupby(["device_id", "tanggal"], as_index=False)
-        .agg(
-            total_jam=("prediksi_anomali", "count"),
-            jumlah_anomali=("prediksi_anomali", "sum"),
-        )
-    )
-    agregasi["tanggal"] = agregasi["tanggal"].astype(str)
-    agregasi["total_jam"] = agregasi["total_jam"].astype(int)
-    agregasi["jumlah_anomali"] = agregasi["jumlah_anomali"].astype(int)
-    agregasi["jumlah_normal"] = agregasi["total_jam"] - agregasi["jumlah_anomali"]
-
-    records_harian = json.loads(agregasi.to_json(orient="records"))
-    upsert_batch("agregasi_harian", records_harian, on_conflict="device_id,tanggal")
-    print(f"Berhasil menyimpan {len(records_harian)} baris ke agregasi_harian.")
-
-    catat_log(
-        "sukses",
-        f"Pipeline selesai dengan model {info.get('model_name', 'RandomForest')}",
-        jumlah_mentah=len(raw),
-        jumlah_jam=len(records_jam),
-    )
-    print("Pipeline selesai tanpa error!")
+    model = joblib.load(os.path.join(AKAR, "models", "model.joblib"))
+    info = json.load(open(os.path.join(AKAR, "models", "model_info.json"), encoding="utf-8"))
+    db = Supabase()
+    t0, status, pesan = time.time(), "gagal", ""
+    c = {"jam_diproses": 0, "baris_mentah": 0, "hari_diperbarui": 0}
+    try:
+        c = proses(db, model, info)
+        status, pesan = "berhasil", json.dumps(c["detail"])
+    except Exception as e:
+        pesan = repr(e)
+        raise
+    finally:
+        log = {"status": status, "jam_diproses": c["jam_diproses"], "baris_mentah": c["baris_mentah"],
+               "hari_diperbarui": c["hari_diperbarui"], "durasi_detik": round(time.time() - t0, 1),
+               "pesan": pesan[:4000], "run_id": os.environ.get("GITHUB_RUN_ID")}
+        print(json.dumps(log, indent=1))
+        db.insert("log_pipeline", [log])
 
 
 if __name__ == "__main__":
