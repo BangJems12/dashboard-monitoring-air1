@@ -14,7 +14,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: pipeline-air-minum
+  group: pipeline-air-minum   # sama dengan pipeline.yml agar tidak berjalan bersamaan
   cancel-in-progress: false
 
 jobs:
@@ -31,6 +31,7 @@ jobs:
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          PYTHONUNBUFFERED: "1"
         run: python uji/uji_pipeline.py ${{ inputs.aksi }}
       - name: Simpan sidik ke repositori
         if: inputs.aksi == 'sidik'
