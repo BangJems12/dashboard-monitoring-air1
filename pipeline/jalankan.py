@@ -151,8 +151,9 @@ def main():
         info = json.load(f)
     fitur = info.get("features", FITUR_33)
 
-    # Prediksi anomali
+    # Prediksi anomali & isi kolom status
     jam_df["prediksi_anomali"] = model.predict(jam_df[fitur]).astype(int)
+    jam_df["status"] = jam_df["prediksi_anomali"].map({1: "Anomali", 0: "Normal"})
 
     # Konversi kolom waktu ke string ISO agar aman untuk JSON Supabase
     hasil_df = jam_df.copy()
