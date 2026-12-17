@@ -38,6 +38,7 @@ def ambil_data_mentah() -> pd.DataFrame:
     rows = []
     last_id = 0
     limit = 500
+    batch_gagal = 0
     print("Mengambil data dari Supabase (monitoring_air)...")
 
     while True:
@@ -47,6 +48,7 @@ def ambil_data_mentah() -> pd.DataFrame:
             "id": f"gt.{last_id}",
         }
 
+        batch = None
         for percobaan in range(1, 4):
             try:
                 r = requests.get(
@@ -55,15 +57,25 @@ def ambil_data_mentah() -> pd.DataFrame:
                     params=params,
                     timeout=60,
                 )
+                if r.status_code >= 400:
+                    print(f"Detail error Supabase ({r.status_code}): {r.text}")
                 r.raise_for_status()
                 batch = r.json()
                 break
             except requests.RequestException as e:
                 print(f"Gagal mengambil batch id > {last_id} (percobaan {percobaan}/3): {e}")
-                if percobaan == 3:
-                    raise
                 time.sleep(3 * percobaan)
 
+        if batch is None:
+            batch_gagal += 1
+            print(f"PERINGATAN: Melewati batch id > {last_id} sampai {last_id + limit}")
+            last_id += limit
+            if batch_gagal >= 5:
+                print("Terlalu banyak batch gagal berturut-turut, berhenti mengambil data.")
+                break
+            continue
+
+        batch_gagal = 0
         if not batch:
             break
 
