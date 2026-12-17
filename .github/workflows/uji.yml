@@ -1,0 +1,48 @@
+name: Uji Pipeline (7.2.3)
+
+on:
+  workflow_dispatch:
+    inputs:
+      aksi:
+        description: "sidik = simpan sidik data mentah; periksa = jalankan 8 pemeriksaan"
+        required: true
+        default: periksa
+        type: choice
+        options: [sidik, periksa]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: pipeline-air-minum
+  cancel-in-progress: false
+
+jobs:
+  uji:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install --no-cache-dir pandas numpy requests
+      - name: Jalankan pengujian
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+        run: python uji/uji_pipeline.py ${{ inputs.aksi }}
+      - name: Simpan sidik ke repositori
+        if: inputs.aksi == 'sidik'
+        run: |
+          git config user.name "github-actions"
+          git config user.email "actions@github.com"
+          git add uji/sidik_sebelum.json
+          git commit -m "Sidik data mentah sebelum pengujian pipeline" || echo "Tidak ada perubahan"
+          git push
+      - name: Unggah hasil pengujian
+        if: inputs.aksi == 'periksa'
+        uses: actions/upload-artifact@v4
+        with:
+          name: hasil-uji-pipeline
+          path: uji/keluaran/hasil_uji_pipeline.csv
