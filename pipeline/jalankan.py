@@ -43,7 +43,7 @@ class Supabase:
         for coba in range(PERCOBAAN):
             try:
                 r = self.sesi.request(metode, f"{self.url}/rest/v1/{tabel}", headers=hdr, params=params,
-                                      data=None if body is None else json.dumps(body, default=str), timeout=(10, 45))
+                                      data=None if body is None else json.dumps(body, default=str), timeout=(10, 120))
                 if r.status_code < 400:
                     return r
                 pesan = f"{r.status_code} {r.text[:300]}"
@@ -69,8 +69,8 @@ class Supabase:
         return hasil
  
     def upsert(self, tabel, baris, kunci):
-        for i in range(0, len(baris), 200):
-            self._minta("POST", tabel, {"on_conflict": kunci}, baris[i:i + 200],
+        for i in range(0, len(baris), 50):  # batch kecil agar penulisan ringan di paket FREE
+            self._minta("POST", tabel, {"on_conflict": kunci}, baris[i:i + 50],
                         "resolution=merge-duplicates,return=minimal")
  
     def insert(self, tabel, baris):
