@@ -1,9 +1,11 @@
 """Dashboard Monitoring Kualitas Air Minum - Smart Green Campus FILKOM UB.
  
 Membaca tiga tabel Supabase dengan kunci anon/publishable (hak baca saja):
-  monitoring_air  -> nilai terkini (F-11)
+  monitoring_air  -> nilai terkini (F-11, F-16)
   hasil_per_jam   -> riwayat, klasifikasi per jam, detail perubahan (F-12, F-13, F-15)
   agregasi_harian -> agregasi harian dan perbandingan lokasi (F-14)
+  log_pipeline    -> catatan eksekusi pipeline (NF-04)
+Halaman Ringkasan (F-16) merangkum seluruh halaman di atas dalam satu layar.
 Rahasia (.streamlit/secrets.toml atau Secrets di Streamlit Community Cloud):
   SUPABASE_URL = "https://xxxx.supabase.co"
   SUPABASE_KEY = "kunci anon / publishable"   # jangan memakai service role
@@ -143,15 +145,138 @@ if not lokasi:
     st.info("Pilih minimal satu lokasi.")
     st.stop()
  
-tab = st.tabs(["Terkini", "Riwayat", "Klasifikasi per jam", "Harian & perbandingan", "Detail perubahan", "Pipeline"])
+def terkini(dev):
+    return ambil("monitoring_air", {"select": "waktu,ph,tds_ppm,suhu_c,turbidity_index", "device_id": f"eq.{dev}",
+                                    "order": "waktu.desc", "limit": 1})
+
+
+def jam_terakhir(dev):
+    return ambil("hasil_per_jam", {"select": "jam,status", "device_id": f"eq.{dev}", "order": "jam.desc", "limit": 1})
+
+
+hj = gabung(per_jam, lokasi, d0, d1)
+hr = gabung(harian, lokasi, d0, d1)
+log = ambil("log_pipeline", {"select": "*", "order": "waktu.desc", "limit": 48})
+
+tab = st.tabs(["Ringkasan", "Terkini", "Riwayat", "Klasifikasi per jam", "Harian & perbandingan", "Detail perubahan",
+               "Pipeline"])
+
+# ------------------------------------------------------------------ F-16 ringkasan
+with tab[0]:
+    st.subheader("Ringkasan kondisi air minum")
+    # (1) status perangkat dan pipeline
+    sekarang = pd.Timestamp.now(tz=WIB)
+    status_bar, akhir = [], {}
+    for lok in lokasi:
+        dev = LOKASI[lok]
+        df = terkini(dev)
+        if df.empty:
+            status_bar.append(f"○ {lok}: belum ada data")
+            continue
+        t = waktu_mentah_ke_wib(df["waktu"]).iloc[0]
+        akhir[lok] = (t, df.iloc[0])
+        aktif = sekarang - t <= timedelta(minutes=10)
+        jt = jam_terakhir(dev)
+        sj = f", jam terakhir **{jt['status'].iloc[0]}**" if not jt.empty else ""
+        status_bar.append(f"{'●' if aktif else '○'} {lok}: {'aktif' if aktif else 'tidak mengirim data lebih dari 10 menit'}{sj}")
+    if not log.empty:
+        status_bar.append(f"⟳ Pipeline terakhir: {ke_wib(log['waktu']).iloc[0]:%d %b %Y %H.%M} WIB, {log['status'].iloc[0]}")
+    st.info("  \n".join(status_bar))
+
+    # (2) nilai terkini keempat parameter per lokasi
+    for lok in lokasi:
+        if lok not in akhir:
+            continue
+        t, baris = akhir[lok]
+        st.markdown(f"**{lok}** ({LOKASI[lok]}), pembacaan terakhir {t:%d %b %Y %H.%M} WIB")
+        ref = None
+        if not hr.empty:
+            sebelum = hr[(hr["lokasi"] == lok) & (hr["tanggal"] < t.date())]
+            if not sebelum.empty:
+                ref = sebelum.iloc[-1]
+        g24 = hj[hj["lokasi"] == lok].tail(24) if not hj.empty else pd.DataFrame()
+        kol = st.columns(4)
+        for c, (k, lab) in zip(kol, PARAM.items()):
+            v = float(baris[k])
+            d = None
+            if ref is not None and pd.notna(ref[f"{k}_mean"]):
+                d = f"{v - float(ref[f'{k}_mean']):+.2f}"
+            c.metric(lab, f"{v:.2f}", d, delta_color="off")
+            if not g24.empty:
+                c.altair_chart(alt.Chart(g24).mark_line(strokeWidth=1.5).encode(
+                    x=alt.X("jam:T", axis=None), y=alt.Y(f"{k}_mean:Q", axis=None, scale=alt.Scale(zero=False)),
+                    tooltip=[alt.Tooltip("jam:T", format="%d %b %H.%M"), alt.Tooltip(f"{k}_mean:Q", format=".2f")]
+                ).properties(height=50))
+    st.caption("Selisih = nilai terkini dikurangi rata-rata harian hari sebelumnya. Grafik kecil = rata-rata per jam "
+               "pada 24 jam terakhir dalam rentang terpilih. Rincian pada tab Terkini.")
+
+    if hj.empty:
+        st.info("Tidak ada data hasil pengolahan pada rentang ini.")
+    else:
+        # (3) tren per jam keempat parameter
+        st.markdown("**Tren per jam keempat parameter**")
+        anom = hj[hj["status"] == "anomali"]
+        g2 = st.columns(2)
+        for i, (k, lab) in enumerate(PARAM.items()):
+            garis = alt.Chart(hj).mark_line(strokeWidth=1.5).encode(
+                x=alt.X("jam:T", title=None), y=alt.Y(f"{k}_mean:Q", title=lab, scale=alt.Scale(zero=False)),
+                color=alt.Color("lokasi:N", title="Lokasi"))
+            titik = alt.Chart(anom).mark_circle(size=30, color="#E45756").encode(
+                x="jam:T", y=f"{k}_mean:Q",
+                tooltip=[alt.Tooltip("jam:T", format="%d %b %H.%M"), "lokasi:N", alt.Tooltip(f"{k}_mean:Q", format=".2f")])
+            g2[i % 2].altair_chart((garis + titik).properties(height=200, title=lab))
+        st.caption("Garis = rata-rata per jam; titik merah = jam berstatus anomali. Rincian pada tab Riwayat dan "
+                   "Klasifikasi per jam.")
+
+        # (4) ringkasan klasifikasi dan (5) ringkasan harian
+        ka, kb = st.columns(2)
+        with ka:
+            st.markdown("**Ringkasan klasifikasi**")
+            n, nn, na = len(hj), int((hj["status"] == "normal").sum()), int((hj["status"] == "anomali").sum())
+            m = st.columns(3)
+            m[0].metric("Jam diproses", n)
+            m[1].metric("Normal", nn)
+            m[2].metric("Anomali", na, f"{na / n * 100:.1f}% jam diproses" if n else None, delta_color="off")
+            if anom.empty:
+                st.caption("Tidak ada jam anomali pada rentang terpilih.")
+            else:
+                ak = anom.sort_values("jam").iloc[-1]
+                st.caption(f"Hari terakhir dengan anomali: {ak['jam']:%d %b %Y} ({ak['lokasi']}). "
+                           "Rincian pada tab Klasifikasi per jam.")
+        with kb:
+            st.markdown("**Ringkasan harian (7 hari terakhir)**")
+            if hr.empty:
+                st.caption("Belum ada agregasi harian pada rentang ini.")
+            else:
+                r7 = hr.sort_values("tanggal").groupby("lokasi").tail(7).sort_values(["tanggal", "lokasi"], ascending=[False, True])
+                r7 = r7[["tanggal", "lokasi", "status", "ph_mean", "tds_ppm_mean", "suhu_c_mean", "turbidity_index_mean"]]
+                st.dataframe(r7.rename(columns={"ph_mean": "pH", "tds_ppm_mean": "TDS", "suhu_c_mean": "suhu",
+                                                "turbidity_index_mean": "kekeruhan"}).round(2), hide_index=True)
+                st.caption("Rata-rata dihitung dari jam berstatus normal. Rincian pada tab Harian & perbandingan.")
+
+        # (6) sorotan perubahan hari terakhir
+        st.markdown("**Sorotan perubahan hari terakhir**")
+        sorot = []
+        for lok, g in hj.groupby("lokasi"):
+            tgl = g["jam"].dt.date.max()
+            h = g[g["jam"].dt.date == tgl]
+            rh = hr[(hr["lokasi"] == lok) & (hr["tanggal"] == tgl)] if not hr.empty else pd.DataFrame()
+            for k, lab in PARAM.items():
+                i0, i1 = h[f"{k}_min"].idxmin(), h[f"{k}_max"].idxmax()
+                rata = None if rh.empty or pd.isna(rh[f"{k}_mean"].iloc[0]) else round(float(rh[f"{k}_mean"].iloc[0]), 2)
+                sorot.append({"tanggal": tgl, "lokasi": lok, "parameter": lab,
+                              "terendah (jam)": f"{h.loc[i0, f'{k}_min']:.2f} ({h.loc[i0, 'jam']:%H.%M})",
+                              "tertinggi (jam)": f"{h.loc[i1, f'{k}_max']:.2f} ({h.loc[i1, 'jam']:%H.%M})",
+                              "rata-rata harian": rata})
+        st.dataframe(pd.DataFrame(sorot), hide_index=True)
+        st.caption("Nilai terendah dan tertinggi pada tanggal terakhir dalam rentang terpilih. Rincian pada tab Detail perubahan.")
  
 # ------------------------------------------------------------------ F-11 nilai terkini
-with tab[0]:
+with tab[1]:
     st.subheader("Nilai pengukuran terkini")
     for lok in lokasi:
         dev = LOKASI[lok]
-        df = ambil("monitoring_air", {"select": "waktu,ph,tds_ppm,suhu_c,turbidity_index", "device_id": f"eq.{dev}",
-                                      "order": "waktu.desc", "limit": 1})
+        df = terkini(dev)
         st.markdown(f"**{lok}** ({dev})")
         if df.empty:
             st.warning("Belum ada data.")
@@ -161,14 +286,13 @@ with tab[0]:
         kol = st.columns(4)
         for c, (k, lab) in zip(kol, PARAM.items()):
             c.metric(lab, f"{float(df[k].iloc[0]):.2f}")
-        jam = ambil("hasil_per_jam", {"select": "jam,status", "device_id": f"eq.{dev}", "order": "jam.desc", "limit": 1})
+        jam = jam_terakhir(dev)
         status = f"; status jam terakhir yang diproses: **{jam['status'].iloc[0]}** ({ke_wib(jam['jam']).iloc[0]:%d %b %H.%M} WIB)" if not jam.empty else ""
         catatan = " Perangkat tidak mengirim data lebih dari 10 menit." if umur > timedelta(minutes=10) else ""
         st.caption(f"Pembacaan terakhir {t:%d %b %Y %H.%M.%S} WIB{status}.{catatan}")
  
 # ------------------------------------------------------------------ F-12 riwayat & grafik
-hj = gabung(per_jam, lokasi, d0, d1)
-with tab[1]:
+with tab[2]:
     st.subheader(f"Riwayat {PARAM[param]} per jam")
     if hj.empty:
         st.info("Tidak ada data pada rentang ini.")
@@ -189,7 +313,7 @@ with tab[1]:
         st.download_button("Unduh CSV", tabel.to_csv(index=False).encode(), "riwayat_per_jam.csv", "text/csv")
  
 # ------------------------------------------------------------------ F-13 klasifikasi & rekap anomali
-with tab[2]:
+with tab[3]:
     st.subheader("Hasil klasifikasi per jam")
     if hj.empty:
         st.info("Tidak ada data pada rentang ini.")
@@ -213,8 +337,7 @@ with tab[2]:
         st.dataframe(an, hide_index=True)
  
 # ------------------------------------------------------------------ F-14 harian & perbandingan
-hr = gabung(harian, lokasi, d0, d1)
-with tab[3]:
+with tab[4]:
     st.subheader("Agregasi harian")
     st.caption("Rata-rata harian dihitung hanya dari jam berstatus normal. Status sementara berarti hari masih berjalan.")
     if hr.empty:
@@ -244,7 +367,7 @@ with tab[3]:
         st.caption("Kedua lokasi diamati pada waktu berbeda, sehingga perbedaan nilai juga dapat dipengaruhi waktu pengamatan.")
  
 # ------------------------------------------------------------------ F-15 detail perubahan
-with tab[4]:
+with tab[5]:
     st.subheader(f"Detail perubahan {PARAM[param]}")
     if hj.empty:
         st.info("Tidak ada data pada rentang ini.")
@@ -271,13 +394,13 @@ with tab[4]:
             color=alt.value("#4C78A8")))
  
 # ------------------------------------------------------------------ catatan pipeline (NF-04)
-with tab[5]:
+with tab[6]:
     st.subheader("Catatan eksekusi pipeline")
-    log = ambil("log_pipeline", {"select": "*", "order": "waktu.desc", "limit": 48})
     if log.empty:
         st.info("Belum ada catatan pipeline.")
     else:
-        log["waktu"] = ke_wib(log["waktu"]).dt.strftime("%Y-%m-%d %H.%M")
-        kol = [c for c in ["waktu", "status", "jam_diproses", "baris_mentah", "hari_diperbarui", "durasi_detik", "pesan", "run_id"] if c in log.columns]
-        st.dataframe(log[kol], hide_index=True)
+        lg = log.copy()
+        lg["waktu"] = ke_wib(lg["waktu"]).dt.strftime("%Y-%m-%d %H.%M")
+        kol = [c for c in ["waktu", "status", "jam_diproses", "baris_mentah", "hari_diperbarui", "durasi_detik", "pesan", "run_id"] if c in lg.columns]
+        st.dataframe(lg[kol], hide_index=True)
  
