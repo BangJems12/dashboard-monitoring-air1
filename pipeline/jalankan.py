@@ -1,10 +1,12 @@
-"""Pipeline Monitoring Air Minum (dijalankan GitHub Actions setiap jam).
- 
+"""Pipeline ETL Monitoring Air Minum (dijalankan GitHub Actions setiap jam).
+
 Setiap eksekusi hanya memproses jam yang belum diproses:
-  1. membaca jam terakhir pada hasil_per_jam untuk setiap perangkat,
-  2. mengambil data mentah sejak jam tersebut dari monitoring_air (per jendela 6 jam, memakai indeks device_id, waktu),
-  3. membersihkan data, meringkas per jam, dan mengklasifikasikan dengan model terpilih,
-  4. menyimpan hasil per jam, menyusun ulang agregasi harian tanggal yang terdampak, lalu mencatat log.
+  Extract  : membaca jam terakhir pada hasil_per_jam untuk setiap perangkat, lalu mengambil data mentah
+             sejak jam tersebut dari monitoring_air (per jendela 1 jam, memakai indeks device_id, waktu),
+  Transform: membersihkan data, meringkas per jam, memvalidasi data berdasarkan catatan lapangan,
+             menilai kelayakan setiap jam terhadap baku mutu pH dan TDS (Permenkes No. 2 Tahun 2023),
+             dan menyusun agregasi harian,
+  Load     : menyimpan hasil per jam dan agregasi harian ke Supabase, lalu mencatat log.
 Pipeline berhenti dengan status gagal bila ada data yang tidak terbaca, sehingga tidak ada data yang terlewat.
  
 Variabel lingkungan: SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY,
@@ -15,12 +17,11 @@ import os
 import sys
 import time
  
-import joblib
 import pandas as pd
 import requests
  
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from olah import LOKASI_MAP, NUMERIC_COLS, bersihkan_data, ringkas_per_jam, susun_agregasi_harian  # noqa: E402
+from olah import LOKASI_MAP, NUMERIC_COLS, bersihkan_data, nilai_kelayakan, ringkas_per_jam, susun_agregasi_harian  # noqa: E402
  
 AKAR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WIB = "Asia/Jakarta"
@@ -131,11 +132,9 @@ def ambil_mentah(db, dev, mulai, selesai):
     return pd.DataFrame(hasil)
  
  
-def proses(db, model, info, sekarang=None):
+def proses(db, sekarang=None):
     sekarang = sekarang or pd.Timestamp.now(tz=WIB)
     batas = sekarang.floor("h")  # jam yang sedang berjalan belum diproses
-    fitur = info.get("features")
-    nama_model = info.get("model_name", "RandomForest")
     kolom = db.kolom()
     c = {"jam_diproses": 0, "baris_mentah": 0, "hari_diperbarui": 0, "detail": {}}
     terdampak, batas_dev = {}, {}
@@ -154,11 +153,7 @@ def proses(db, model, info, sekarang=None):
         jam = ringkas_per_jam(detik)
         if jam.empty:
             continue
-        pred = model.predict(jam[fitur])
-        jam["prediksi_anomali"] = pred.astype(int)
-        jam["status"] = ["anomali" if p == 1 else "normal" for p in pred]
-        jam["prob_anomali"] = model.predict_proba(jam[fitur])[:, 1] if hasattr(model, "predict_proba") else None
-        jam["model"] = nama_model
+        jam = nilai_kelayakan(jam)
         jam["diproses_pada"] = pd.Timestamp.now(tz="UTC").isoformat()
         rec = jam.copy()
         rec["jam"] = rec["jam"].map(iso_utc)
@@ -166,7 +161,8 @@ def proses(db, model, info, sekarang=None):
         c["jam_diproses"] += len(jam)
         c["baris_mentah"] += len(mentah)
         c["detail"][dev] = {"dari": str(mulai), "sampai": str(selesai), "baris": len(mentah), "jam": len(jam),
-                            "anomali": int(pred.sum())}
+                            "tidak_valid": int((jam["status_data"] != "valid").sum()),
+                            "tidak_layak": int((jam["status_kelayakan"] == "tidak layak minum").sum())}
         terdampak.setdefault(dev, set()).update(jam["tanggal"])
     for r in db.get("agregasi_harian", {"select": "device_id,tanggal", "status": "eq.sementara"}):
         terdampak.setdefault(r["device_id"], set()).add(str(r["tanggal"]))
@@ -176,12 +172,11 @@ def proses(db, model, info, sekarang=None):
         if hj.empty:
             continue
         for k in hj.columns:
-            if k.endswith(("_mean", "_min", "_max")) or k == "n_pengukuran":
+            if k.endswith(("_mean", "_min", "_max")) or k in ("n_pengukuran", "kelengkapan"):
                 hj[k] = pd.to_numeric(hj[k], errors="coerce")
         hj["tanggal"] = hj["tanggal"].astype(str)
         sampai = batas_dev.get(dev, batas - pd.Timedelta(hours=1))
         ag = susun_agregasi_harian(hj, sampai + pd.Timedelta(hours=1))
-        ag["total_jam"], ag["jumlah_normal"], ag["jumlah_anomali"] = ag["jam_tercatat"], ag["jam_normal"], ag["jam_anomali"]
         ag["diperbarui_pada"] = pd.Timestamp.now(tz="UTC").isoformat()
         db.upsert("agregasi_harian", saring(bersih_json(ag), "agregasi_harian", kolom), "device_id,tanggal")
         c["hari_diperbarui"] += len(ag)
@@ -189,13 +184,11 @@ def proses(db, model, info, sekarang=None):
  
  
 def main():
-    model = joblib.load(os.path.join(AKAR, "models", "model.joblib"))
-    info = json.load(open(os.path.join(AKAR, "models", "model_info.json"), encoding="utf-8"))
     db = Supabase()
     t0, status, pesan = time.time(), "gagal", ""
     c = {"jam_diproses": 0, "baris_mentah": 0, "hari_diperbarui": 0}
     try:
-        c = proses(db, model, info)
+        c = proses(db)
         status, pesan = "berhasil", json.dumps(c["detail"])
     except Exception as e:
         pesan = repr(e)
