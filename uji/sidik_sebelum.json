@@ -1,0 +1,11 @@
+{
+ "waktu_sidik": "2026-12-22T09:22:02.612196+07:00",
+ "jumlah_baris": 987791,
+ "per_perangkat": {
+  "esp32-01": 468823,
+  "esp32-02": 518968
+ },
+ "id_min": 1,
+ "id_max": 987791,
+ "sha256": "4ca326a1f004afa482ee6e65d8f3f2bd4f3529421bcdb80d2d699f1048b3fbf9"
+}
