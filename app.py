@@ -232,7 +232,7 @@ with tab[0]:
                 color=alt.Color("status_kelayakan:N", scale=alt.Scale(domain=STATUS, range=WARNA), legend=None),
                 tooltip=[alt.Tooltip("jam:T", format="%d %b %H.%M"), "lokasi:N", "status_kelayakan:N",
                          alt.Tooltip(f"{k}_mean:Q", format=".2f")])
-            g2[i % 2].altair_chart((garis + titik).properties(height=200, title=lab))
+            g2[i % 2].altair_chart((garis + titik).resolve_scale(color="independent").properties(height=200, title=lab))
         st.caption("Garis = rata-rata per jam; titik merah = jam tidak layak minum; titik abu-abu = jam tidak dinilai "
                    "(periode gangguan sensor). Rincian pada tab Riwayat dan Kelayakan per jam.")
 
