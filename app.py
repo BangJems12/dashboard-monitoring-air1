@@ -2,7 +2,7 @@
  
 Membaca tiga tabel Supabase dengan kunci anon/publishable (hak baca saja):
   monitoring_air  -> nilai terkini (F-11, F-16)
-  hasil_per_jam   -> riwayat, klasifikasi per jam, detail perubahan (F-12, F-13, F-15)
+  hasil_per_jam   -> riwayat, kelayakan per jam, detail perubahan (F-12, F-13, F-15)
   agregasi_harian -> agregasi harian dan perbandingan lokasi (F-14)
   log_pipeline    -> catatan eksekusi pipeline (NF-04)
 Halaman Ringkasan (F-16) merangkum seluruh halaman di atas dalam satu layar.
@@ -25,6 +25,10 @@ WIB = "Asia/Jakarta"
 LOKASI = {"Junction": "esp32-01", "Lantai 7": "esp32-02"}
 PARAM = {"ph": "pH", "tds_ppm": "TDS (ppm)", "suhu_c": "Suhu (°C)", "turbidity_index": "Indeks kekeruhan"}
 SUMBER_LOKAL = os.environ.get("DASHBOARD_SUMBER_LOKAL")  # folder CSV untuk uji tanpa Supabase
+# Baku mutu Permenkes RI No. 2 Tahun 2023 untuk parameter penentu kelayakan (sama dengan pipeline/olah.py)
+BAKU = {"ph": (6.5, 8.5), "tds_ppm": (None, 300.0)}
+STATUS = ["layak minum", "tidak layak minum", "tidak dinilai"]
+WARNA = ["#2E9E5B", "#E45756", "#9E9E9E"]
  
  
 def rahasia(k, bawaan=None):
@@ -112,9 +116,11 @@ def gabung(fungsi, lokasi, d0, d1):
  
 # ------------------------------------------------------------------ header & filter
 st.title("Dashboard Monitoring Kualitas Air Minum")
-st.caption("Smart Green Campus FILKOM Universitas Brawijaya. Nilai berasal dari sensor IoT dan bukan hasil uji "
-           "laboratorium, sehingga tidak menyatakan air layak atau tidak layak diminum. Status anomali menandai jam "
-           "dengan pembacaan sensor yang tidak wajar. Junction dan Lantai 7 diamati pada periode yang berbeda.")
+st.caption("Smart Green Campus FILKOM Universitas Brawijaya. Status layak atau tidak layak minum dinilai dari pH "
+           "(6,5–8,5) dan TDS (< 300 mg/L) sesuai Permenkes RI No. 2 Tahun 2023 berdasarkan pembacaan sensor IoT. "
+           "Parameter mikrobiologi tidak diukur, sedangkan suhu dan indeks kekeruhan ditampilkan sebagai informasi. "
+           "Jam pada periode gangguan sensor menurut catatan lapangan berstatus tidak dinilai. "
+           "Junction dan Lantai 7 diamati pada periode yang berbeda.")
  
 rentang = {}
 for lok, dev in LOKASI.items():
@@ -151,14 +157,14 @@ def terkini(dev):
 
 
 def jam_terakhir(dev):
-    return ambil("hasil_per_jam", {"select": "jam,status", "device_id": f"eq.{dev}", "order": "jam.desc", "limit": 1})
+    return ambil("hasil_per_jam", {"select": "jam,status_kelayakan", "device_id": f"eq.{dev}", "order": "jam.desc", "limit": 1})
 
 
 hj = gabung(per_jam, lokasi, d0, d1)
 hr = gabung(harian, lokasi, d0, d1)
 log = ambil("log_pipeline", {"select": "*", "order": "waktu.desc", "limit": 48})
 
-tab = st.tabs(["Ringkasan", "Terkini", "Riwayat", "Klasifikasi per jam", "Harian & perbandingan", "Detail perubahan",
+tab = st.tabs(["Ringkasan", "Terkini", "Riwayat", "Kelayakan per jam", "Harian & perbandingan", "Detail perubahan",
                "Pipeline"])
 
 # ------------------------------------------------------------------ F-16 ringkasan
@@ -177,7 +183,7 @@ with tab[0]:
         akhir[lok] = (t, df.iloc[0])
         aktif = sekarang - t <= timedelta(minutes=10)
         jt = jam_terakhir(dev)
-        sj = f", jam terakhir **{jt['status'].iloc[0]}**" if not jt.empty else ""
+        sj = f", jam terakhir **{jt['status_kelayakan'].iloc[0]}**" if not jt.empty else ""
         status_bar.append(f"{'●' if aktif else '○'} {lok}: {'aktif' if aktif else 'tidak mengirim data lebih dari 10 menit'}{sj}")
     if not log.empty:
         status_bar.append(f"⟳ Pipeline terakhir: {ke_wib(log['waktu']).iloc[0]:%d %b %Y %H.%M} WIB, {log['status'].iloc[0]}")
@@ -215,44 +221,52 @@ with tab[0]:
     else:
         # (3) tren per jam keempat parameter
         st.markdown("**Tren per jam keempat parameter**")
-        anom = hj[hj["status"] == "anomali"]
+        anom = hj[hj["status_kelayakan"] != "layak minum"]
         g2 = st.columns(2)
         for i, (k, lab) in enumerate(PARAM.items()):
             garis = alt.Chart(hj).mark_line(strokeWidth=1.5).encode(
                 x=alt.X("jam:T", title=None), y=alt.Y(f"{k}_mean:Q", title=lab, scale=alt.Scale(zero=False)),
                 color=alt.Color("lokasi:N", title="Lokasi"))
-            titik = alt.Chart(anom).mark_circle(size=30, color="#E45756").encode(
+            titik = alt.Chart(anom).mark_circle(size=30).encode(
                 x="jam:T", y=f"{k}_mean:Q",
-                tooltip=[alt.Tooltip("jam:T", format="%d %b %H.%M"), "lokasi:N", alt.Tooltip(f"{k}_mean:Q", format=".2f")])
+                color=alt.Color("status_kelayakan:N", scale=alt.Scale(domain=STATUS, range=WARNA), legend=None),
+                tooltip=[alt.Tooltip("jam:T", format="%d %b %H.%M"), "lokasi:N", "status_kelayakan:N",
+                         alt.Tooltip(f"{k}_mean:Q", format=".2f")])
             g2[i % 2].altair_chart((garis + titik).properties(height=200, title=lab))
-        st.caption("Garis = rata-rata per jam; titik merah = jam berstatus anomali. Rincian pada tab Riwayat dan "
-                   "Klasifikasi per jam.")
+        st.caption("Garis = rata-rata per jam; titik merah = jam tidak layak minum; titik abu-abu = jam tidak dinilai "
+                   "(periode gangguan sensor). Rincian pada tab Riwayat dan Kelayakan per jam.")
 
-        # (4) ringkasan klasifikasi dan (5) ringkasan harian
+        # (4) ringkasan kelayakan dan (5) ringkasan harian
         ka, kb = st.columns(2)
         with ka:
-            st.markdown("**Ringkasan klasifikasi**")
-            n, nn, na = len(hj), int((hj["status"] == "normal").sum()), int((hj["status"] == "anomali").sum())
+            st.markdown("**Ringkasan kelayakan air minum**")
+            n = len(hj)
+            nl = int((hj["status_kelayakan"] == "layak minum").sum())
+            nt = int((hj["status_kelayakan"] == "tidak layak minum").sum())
+            nd = int((hj["status_kelayakan"] == "tidak dinilai").sum())
             m = st.columns(3)
-            m[0].metric("Jam diproses", n)
-            m[1].metric("Normal", nn)
-            m[2].metric("Anomali", na, f"{na / n * 100:.1f}% jam diproses" if n else None, delta_color="off")
-            if anom.empty:
-                st.caption("Tidak ada jam anomali pada rentang terpilih.")
+            m[0].metric("Jam layak minum", nl, f"{nl / (nl + nt) * 100:.1f}% jam dinilai" if nl + nt else None, delta_color="off")
+            m[1].metric("Jam tidak layak minum", nt)
+            m[2].metric("Jam tidak dinilai", nd, f"dari {n} jam diproses", delta_color="off")
+            tl = hj[hj["status_kelayakan"] == "tidak layak minum"]
+            if tl.empty:
+                st.caption("Seluruh jam yang dinilai pada rentang terpilih memenuhi baku mutu pH dan TDS.")
             else:
-                ak = anom.sort_values("jam").iloc[-1]
-                st.caption(f"Hari terakhir dengan anomali: {ak['jam']:%d %b %Y} ({ak['lokasi']}). "
-                           "Rincian pada tab Klasifikasi per jam.")
+                ak = tl.sort_values("jam").iloc[-1]
+                st.caption(f"Jam tidak layak terakhir: {ak['jam']:%d %b %Y %H.%M} ({ak['lokasi']}, {ak['keterangan']}). "
+                           "Rincian pada tab Kelayakan per jam.")
         with kb:
             st.markdown("**Ringkasan harian (7 hari terakhir)**")
             if hr.empty:
                 st.caption("Belum ada agregasi harian pada rentang ini.")
             else:
                 r7 = hr.sort_values("tanggal").groupby("lokasi").tail(7).sort_values(["tanggal", "lokasi"], ascending=[False, True])
-                r7 = r7[["tanggal", "lokasi", "status", "ph_mean", "tds_ppm_mean", "suhu_c_mean", "turbidity_index_mean"]]
-                st.dataframe(r7.rename(columns={"ph_mean": "pH", "tds_ppm_mean": "TDS", "suhu_c_mean": "suhu",
-                                                "turbidity_index_mean": "kekeruhan"}).round(2), hide_index=True)
-                st.caption("Rata-rata dihitung dari jam berstatus normal. Rincian pada tab Harian & perbandingan.")
+                r7 = r7[["tanggal", "lokasi", "status_kelayakan", "ph_mean", "tds_ppm_mean", "suhu_c_mean",
+                         "turbidity_index_mean"]]
+                st.dataframe(r7.rename(columns={"status_kelayakan": "kelayakan", "ph_mean": "pH", "tds_ppm_mean": "TDS",
+                                                "suhu_c_mean": "suhu", "turbidity_index_mean": "kekeruhan"}).round(2),
+                             hide_index=True)
+                st.caption("Rata-rata dihitung dari jam dengan data valid. Rincian pada tab Harian & perbandingan.")
 
         # (6) sorotan perubahan hari terakhir
         st.markdown("**Sorotan perubahan hari terakhir**")
@@ -287,7 +301,7 @@ with tab[1]:
         for c, (k, lab) in zip(kol, PARAM.items()):
             c.metric(lab, f"{float(df[k].iloc[0]):.2f}")
         jam = jam_terakhir(dev)
-        status = f"; status jam terakhir yang diproses: **{jam['status'].iloc[0]}** ({ke_wib(jam['jam']).iloc[0]:%d %b %H.%M} WIB)" if not jam.empty else ""
+        status = f"; status jam terakhir yang diproses: **{jam['status_kelayakan'].iloc[0]}** ({ke_wib(jam['jam']).iloc[0]:%d %b %H.%M} WIB)" if not jam.empty else ""
         catatan = " Perangkat tidak mengirim data lebih dari 10 menit." if umur > timedelta(minutes=10) else ""
         st.caption(f"Pembacaan terakhir {t:%d %b %Y %H.%M.%S} WIB{status}.{catatan}")
  
@@ -304,46 +318,67 @@ with tab[2]:
             alt.Tooltip("jam:T", format="%d %b %H.%M"), "lokasi:N",
             alt.Tooltip(f"{param}_mean:Q", format=".2f", title="rata-rata"),
             alt.Tooltip(f"{param}_min:Q", format=".2f", title="minimum"),
-            alt.Tooltip(f"{param}_max:Q", format=".2f", title="maksimum"), "status:N"])
+            alt.Tooltip(f"{param}_max:Q", format=".2f", title="maksimum"), "status_kelayakan:N"])
         st.altair_chart((pita + garis).interactive())
         st.caption("Garis = rata-rata per jam; pita = rentang minimum–maksimum dalam jam tersebut.")
-        tabel = hj[["lokasi", "jam", "n_pengukuran", f"{param}_mean", f"{param}_min", f"{param}_max", "status"]].copy()
+        tabel = hj[["lokasi", "jam", "n_pengukuran", f"{param}_mean", f"{param}_min", f"{param}_max",
+                    "status_kelayakan", "keterangan"]].copy()
         tabel["jam"] = tabel["jam"].dt.strftime("%Y-%m-%d %H.%M")
         st.dataframe(tabel, hide_index=True)
         st.download_button("Unduh CSV", tabel.to_csv(index=False).encode(), "riwayat_per_jam.csv", "text/csv")
  
-# ------------------------------------------------------------------ F-13 klasifikasi & rekap anomali
+# ------------------------------------------------------------------ F-13 kelayakan per jam
 with tab[3]:
-    st.subheader("Hasil klasifikasi per jam")
+    st.subheader("Kelayakan air minum per jam")
+    st.markdown("Baku mutu Permenkes RI No. 2 Tahun 2023 yang digunakan: **pH 6,5–8,5** dan **TDS < 300 mg/L**. "
+                "Suatu jam berstatus layak minum bila seluruh pengukuran pada jam tersebut memenuhi kedua baku mutu.")
     if hj.empty:
         st.info("Tidak ada data pada rentang ini.")
     else:
-        k = st.columns(3)
+        k = st.columns(4)
         k[0].metric("Jam diproses", len(hj))
-        k[1].metric("Jam normal", int((hj["status"] == "normal").sum()))
-        k[2].metric("Jam anomali", int((hj["status"] == "anomali").sum()))
+        for c, s_ in zip(k[1:], STATUS):
+            c.metric(f"Jam {s_}", int((hj["status_kelayakan"] == s_).sum()))
+        y_mean = alt.Y(f"{param}_mean:Q", title=PARAM[param], scale=alt.Scale(zero=False))
         titik = alt.Chart(hj).mark_circle(size=40).encode(
-            x=alt.X("jam:T", title="Jam (WIB)"), y=alt.Y(f"{param}_mean:Q", title=PARAM[param], scale=alt.Scale(zero=False)),
-            color=alt.Color("status:N", scale=alt.Scale(domain=["normal", "anomali"], range=["#4C78A8", "#E45756"])),
-            shape="lokasi:N", tooltip=[alt.Tooltip("jam:T", format="%d %b %H.%M"), "lokasi:N", "status:N"])
-        st.altair_chart(titik.interactive())
-        st.markdown("**Rekap jam anomali per hari**")
-        rekap = hj.assign(tanggal=hj["jam"].dt.date).groupby(["tanggal", "lokasi"])["status"].agg(
-            jam_normal=lambda s: int((s == "normal").sum()), jam_anomali=lambda s: int((s == "anomali").sum())).reset_index()
-        st.dataframe(rekap[rekap["jam_anomali"] > 0] if st.toggle("Hanya hari yang memiliki anomali", True) else rekap, hide_index=True)
-        an = hj[hj["status"] == "anomali"][["lokasi", "jam", "n_pengukuran", "tds_ppm_mean", "tds_ppm_std", "ph_mean", "model"]].copy()
-        an["jam"] = an["jam"].dt.strftime("%Y-%m-%d %H.%M")
-        st.markdown("**Daftar jam anomali**")
-        st.dataframe(an, hide_index=True)
- 
+            x=alt.X("jam:T", title="Jam (WIB)"), y=y_mean,
+            color=alt.Color("status_kelayakan:N", title="Status", scale=alt.Scale(domain=STATUS, range=WARNA)),
+            shape="lokasi:N", tooltip=[alt.Tooltip("jam:T", format="%d %b %H.%M"), "lokasi:N", "status_kelayakan:N",
+                                       "keterangan:N", alt.Tooltip(f"{param}_min:Q", format=".2f"),
+                                       alt.Tooltip(f"{param}_max:Q", format=".2f")])
+        lapis = [titik]
+        if param in BAKU:
+            batas = pd.DataFrame({"batas": [v for v in BAKU[param] if v is not None]})
+            lapis.append(alt.Chart(batas).mark_rule(strokeDash=[6, 4], color="#E45756").encode(y="batas:Q"))
+            st.caption("Garis putus-putus = batas baku mutu. Sumbu tegak menyesuaikan data, sehingga batas dapat berada "
+                       "di luar tampilan bila seluruh nilai jauh dari batas.")
+        else:
+            st.caption(f"{PARAM[param]} ditampilkan sebagai informasi dan tidak menjadi penentu kelayakan.")
+        st.altair_chart(alt.layer(*lapis).interactive())
+        st.markdown("**Rekap kelayakan per hari**")
+        rekap = hj.assign(tanggal=hj["jam"].dt.date).groupby(["tanggal", "lokasi"])["status_kelayakan"].agg(
+            jam_layak=lambda s_: int((s_ == "layak minum").sum()),
+            jam_tidak_layak=lambda s_: int((s_ == "tidak layak minum").sum()),
+            jam_tidak_dinilai=lambda s_: int((s_ == "tidak dinilai").sum())).reset_index()
+        hanya = st.toggle("Hanya hari yang memiliki jam tidak layak atau tidak dinilai", True)
+        st.dataframe(rekap[(rekap["jam_tidak_layak"] + rekap["jam_tidak_dinilai"]) > 0] if hanya else rekap, hide_index=True)
+        dt = hj[hj["status_kelayakan"] != "layak minum"][["lokasi", "jam", "status_kelayakan", "keterangan", "ph_min",
+                                                          "ph_max", "tds_ppm_max", "n_pengukuran"]].copy()
+        dt["jam"] = dt["jam"].dt.strftime("%Y-%m-%d %H.%M")
+        st.markdown("**Daftar jam tidak layak minum dan tidak dinilai**")
+        st.dataframe(dt, hide_index=True)
+
 # ------------------------------------------------------------------ F-14 harian & perbandingan
 with tab[4]:
     st.subheader("Agregasi harian")
-    st.caption("Rata-rata harian dihitung hanya dari jam berstatus normal. Status sementara berarti hari masih berjalan.")
+    st.caption("Rata-rata harian dihitung dari jam dengan data valid. Hari berstatus layak minum bila seluruh jam yang "
+               "dinilai memenuhi baku mutu, tidak layak minum bila ada jam yang tidak memenuhi, dan tidak dinilai bila "
+               "tidak ada jam dengan data valid. Status sementara berarti hari masih berjalan.")
     if hr.empty:
         st.info("Tidak ada data pada rentang ini.")
     else:
-        kol = ["tanggal", "lokasi", "status", "jam_tercatat", "jam_normal", "jam_anomali", "kelengkapan",
+        kol = ["tanggal", "lokasi", "status_kelayakan", "status", "jam_tercatat", "jam_layak", "jam_tidak_layak",
+               "jam_tidak_valid", "kelengkapan",
                "ph_mean", "tds_ppm_mean", "suhu_c_mean", "turbidity_index_mean"]
         t = hr[kol].copy()
         t["kelengkapan"] = (t["kelengkapan"] * 100).round(1)
@@ -351,12 +386,14 @@ with tab[4]:
         st.altair_chart(alt.Chart(hr).mark_line(point=True).encode(
             x=alt.X("tanggal:T", title="Tanggal"), y=alt.Y(f"{param}_mean:Q", title=f"{PARAM[param]} rata-rata harian",
                                                            scale=alt.Scale(zero=False)),
-            color="lokasi:N", tooltip=["tanggal:T", "lokasi:N", alt.Tooltip(f"{param}_mean:Q", format=".2f"), "status:N"]))
+            color="lokasi:N", tooltip=["tanggal:T", "lokasi:N", alt.Tooltip(f"{param}_mean:Q", format=".2f"),
+                                       "status_kelayakan:N"]))
         st.markdown("**Perbandingan antarlokasi pada rentang terpilih**")
         bar = []
         for lok, g in hr.groupby("lokasi"):
-            w = g["n_pengukuran_normal"]
-            r = {"lokasi": lok, "hari": len(g), "jam normal": int(g["jam_normal"].sum()), "jam anomali": int(g["jam_anomali"].sum())}
+            w = g["n_pengukuran_valid"]
+            r = {"lokasi": lok, "hari": len(g), "jam layak minum": int(g["jam_layak"].sum()),
+                 "jam tidak layak minum": int(g["jam_tidak_layak"].sum()), "jam tidak dinilai": int(g["jam_tidak_valid"].sum())}
             for p, lab in PARAM.items():
                 ok = g[f"{p}_mean"].notna()
                 r[f"{lab} rata-rata"] = round(float((g.loc[ok, f"{p}_mean"] * w[ok]).sum() / w[ok].sum()), 2) if ok.any() else None
@@ -381,11 +418,12 @@ with tab[5]:
         k = st.columns(3)
         k[0].metric("Terendah", f"{g.loc[imin, f'{param}_min']:.2f}", f"pukul {g.loc[imin, 'jam']:%H.%M}–{g.loc[imin, 'jam'] + timedelta(minutes=59):%H.%M}", delta_color="off")
         k[1].metric("Tertinggi", f"{g.loc[imax, f'{param}_max']:.2f}", f"pukul {g.loc[imax, 'jam']:%H.%M}–{g.loc[imax, 'jam'] + timedelta(minutes=59):%H.%M}", delta_color="off")
-        k[2].metric("Rata-rata harian (jam normal)", "–" if (g["status"] == "normal").sum() == 0 else
-                    f"{(g.loc[g.status == 'normal', f'{param}_mean'] * g.loc[g.status == 'normal', 'n_pengukuran']).sum() / g.loc[g.status == 'normal', 'n_pengukuran'].sum():.2f}")
+        v = g["status_data"] == "valid"
+        k[2].metric("Rata-rata harian (data valid)", "–" if not v.any() else
+                    f"{(g.loc[v, f'{param}_mean'] * g.loc[v, 'n_pengukuran']).sum() / g.loc[v, 'n_pengukuran'].sum():.2f}")
         g["selisih"] = g[f"{param}_mean"].diff()
         g["arah"] = g["selisih"].apply(lambda v: "–" if pd.isna(v) else ("naik" if v > 0 else ("turun" if v < 0 else "tetap")))
-        kr = g[["jam", f"{param}_mean", "selisih", "arah", "status"]].copy()
+        kr = g[["jam", f"{param}_mean", "selisih", "arah", "status_kelayakan"]].copy()
         kr["jam"] = kr["jam"].dt.strftime("%H.%M")
         st.markdown("**Kronologi naik dan turun rata-rata per jam**")
         st.dataframe(kr.round(3), hide_index=True)

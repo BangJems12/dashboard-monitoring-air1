@@ -1,45 +1,35 @@
-# Dashboard Monitoring Kualitas Air — ESP32 + Supabase + Streamlit
+# Dashboard Monitoring Kualitas Air Minum FILKOM
 
-Dashboard read-only untuk sensor pH, TDS, dan suhu ESP32, perangkat `esp32-01`.
+Alur sistem: perangkat ESP32 → Supabase (`monitoring_air`) → pipeline ETL pada GitHub Actions setiap jam
+→ Supabase (`hasil_per_jam`, `agregasi_harian`, `log_pipeline`) → dashboard Streamlit.
 
-## 1. Siapkan Supabase
-1. Pastikan tabel `public.monitoring_air` sudah dibuat dan data dari ESP32 telah masuk.
-2. Buka **SQL Editor** Supabase dan jalankan isi `sql_izin_baca.sql`.
-3. **Catatan privasi:** SQL membuat kolom terpilih dari `esp32-01` dapat dibaca **publik** dengan publishable key. Jangan gunakan untuk dataset pribadi. Kebijakan INSERT ESP32 tidak diubah.
+Pipeline tidak memakai pembelajaran mesin. Kelayakan dinilai dengan aturan (*rule-based*) dari baku mutu
+Permenkes RI No. 2 Tahun 2023: layak minum bila pH 6,5–8,5 dan TDS < 300 mg/L.
 
-## 2. Jalankan di Windows (lokal)
-1. Instal Python versi yang didukung Streamlit.
-2. Buka terminal pada folder ini lalu jalankan:
+## Isi repositori
 
-   ```powershell
-   py -m pip install -r requirements.txt
-   ```
+| Berkas | Fungsi |
+|---|---|
+| `pipeline/jalankan.py` | Extract dari `monitoring_air`, memanggil transform, lalu load ke tabel hasil dan `log_pipeline` |
+| `pipeline/olah.py` | Transform: pembersihan, ringkasan per jam, validasi data, penilaian kelayakan, agregasi harian |
+| `app.py` | Dashboard Streamlit (tujuh halaman), hanya membaca data dengan kunci anon |
+| `supabase/00_cek_data.sql` | Pemeriksaan data mentah sebelum pipeline pertama kali dijalankan |
+| `supabase/01_tabel_hasil.sql` | Skema tabel hasil dan Row Level Security (untuk pemasangan baru) |
+| `supabase/02_etl_kelayakan.sql` | Perubahan kolom status data dan status kelayakan (jalankan sekali sebelum pipeline ETL pertama; jangan diulang) |
+| `uji/uji_pipeline.py` | Pengujian pipeline (subbab 7.2.3) |
+| `.github/workflows/pipeline.yml` | Menjalankan pipeline setiap jam (menit ke-7) dan secara manual |
+| `.github/workflows/uji.yml` | Menjalankan pengujian pipeline secara manual |
 
-3. Buat `.streamlit/secrets.toml` sebagai salinan `.streamlit/secrets.toml.example`:
+## Rahasia (GitHub → Settings → Secrets and variables → Actions)
 
-   ```powershell
-   Copy-Item .streamlit\secrets.toml.example .streamlit\secrets.toml
-   ```
+- `SUPABASE_URL`
+- `SUPABASE_SERVICE_ROLE_KEY` (hanya untuk pipeline; jangan ditulis di berkas mana pun)
 
-4. Jalankan:
+Dashboard memakai `.streamlit/secrets.toml` berisi kunci **anon/publishable**, bukan service role.
+Contohnya ada di `.streamlit/secrets.toml.example`.
 
-   ```powershell
-   py -m streamlit run app.py
-   ```
+## Menjalankan
 
-5. Buka `http://localhost:8501` jika tidak terbuka otomatis.
-
-## 3. Deploy melalui Streamlit Community Cloud
-1. Unggah `app.py`, `requirements.txt`, dan `.gitignore` ke repositori GitHub. Jangan unggah file `.streamlit/secrets.toml` lokal atau password Wi-Fi.
-2. Kunjungi https://share.streamlit.io lalu pilih **Create app**.
-3. Pilih repo, branch, dan entrypoint `app.py`.
-4. Buka **Advanced settings → Secrets** dan isi variabel `SUPABASE_URL` dan `SUPABASE_KEY` menggunakan isi `.streamlit/secrets.toml.example` (tanpa baris komentar).
-5. Deploy. Dashboard otomatis memuat data terbaru setiap 60 detik *ketika halamannya aktif*.
-
-## Jika gagal
-- HTTP 401: project key salah.
-- HTTP 403 / kode 42501: cek `GRANT SELECT`, RLS, dan filter `device_id`.
-- HTTP 404: URL proyek atau nama tabel salah.
-- Data kosong: ESP32 belum mengirim atau device_id berbeda dari `esp32-01`.
-
-**Catatan:** Pengukuran sensor belum dapat dijadikan bukti bahwa air aman diminum; pH perlu kalibrasi buffer dan sensor TDS butuh uji akurasi terhadap referensi.
+- Pipeline otomatis: berjalan sendiri setiap jam.
+- Pipeline manual: tab **Actions** → *Pipeline ETL Monitoring Air Minum* → **Run workflow**.
+- Dashboard lokal: `pip install -r requirements.txt` lalu `streamlit run app.py`.
