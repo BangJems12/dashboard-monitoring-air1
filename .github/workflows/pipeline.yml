@@ -1,4 +1,4 @@
-name: Pipeline Monitoring Air Minum
+name: Pipeline ETL Monitoring Air Minum
 
 on:
   schedule:
@@ -28,7 +28,7 @@ jobs:
           python-version: "3.13"
 
       - name: Pasang dependensi
-        run: pip install --no-cache-dir pandas numpy scikit-learn==1.9.1 joblib requests
+        run: pip install --no-cache-dir -r requirements-pipeline.txt
 
       - name: Jalankan pipeline
         env:
